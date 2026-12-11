@@ -1,0 +1,363 @@
+[
+  {
+    "id": "valid-basic-string-and-int",
+    "expectOk": true,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["org", "limit"],
+      "properties": {
+        "org": {"type": "string", "description": "组织名", "example": "一厂"},
+        "limit": {"type": "integer", "description": "行数", "minimum": 1, "maximum": 100}
+      }
+    },
+    "template": "SELECT id FROM t WHERE org = #{org} LIMIT #{limit}",
+    "values": {"org": "二厂", "limit": 20},
+    "expectedSql": "SELECT id FROM t WHERE org = '二厂' LIMIT 20"
+  },
+  {
+    "id": "valid-optional-default-omitted",
+    "expectOk": true,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["org"],
+      "properties": {
+        "org": {"type": "string", "description": "组织", "example": "一厂"},
+        "limit": {"type": "integer", "description": "条数", "default": 50}
+      }
+    },
+    "template": "SELECT id FROM t WHERE org = #{org} LIMIT #{limit}",
+    "values": {"org": "一厂"},
+    "expectedSql": "SELECT id FROM t WHERE org = '一厂' LIMIT 50"
+  },
+  {
+    "id": "valid-optional-default-explicit-null",
+    "expectOk": true,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["org"],
+      "properties": {
+        "org": {"type": "string", "description": "组织", "example": "一厂"},
+        "active": {"type": "boolean", "description": "启用态", "default": true}
+      }
+    },
+    "template": "SELECT id FROM t WHERE org = #{org} AND active = #{active}",
+    "values": {"org": "一厂", "active": null},
+    "expectedSql": "SELECT id FROM t WHERE org = '一厂' AND active = 1"
+  },
+  {
+    "id": "valid-boolean-false",
+    "expectOk": true,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["flag"],
+      "properties": {
+        "flag": {"type": "boolean", "description": "是否启用", "example": false}
+      }
+    },
+    "template": "SELECT 1 FROM t WHERE flag = #{flag}",
+    "values": {"flag": false},
+    "expectedSql": "SELECT 1 FROM t WHERE flag = 0"
+  },
+  {
+    "id": "valid-negative-integer-parenthesized",
+    "expectOk": true,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["offset"],
+      "properties": {
+        "offset": {"type": "integer", "description": "偏移量", "example": -5}
+      }
+    },
+    "template": "SELECT 10 - #{offset} FROM t",
+    "values": {"offset": -5},
+    "expectedSql": "SELECT 10 - (-5) FROM t"
+  },
+  {
+    "id": "valid-tiny-decimal-no-scientific-notation",
+    "expectOk": true,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["delta"],
+      "properties": {
+        "delta": {"type": "number", "description": "阈值", "example": 0.0000001}
+      }
+    },
+    "template": "SELECT id FROM t WHERE diff >= #{delta}",
+    "values": {"delta": 0.0000001},
+    "expectedSql": "SELECT id FROM t WHERE diff >= 0.0000001"
+  },
+  {
+    "id": "valid-negative-decimal-parenthesized",
+    "expectOk": true,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["score"],
+      "properties": {
+        "score": {"type": "number", "description": "分差", "example": -0.25}
+      }
+    },
+    "template": "SELECT id FROM t WHERE score > #{score}",
+    "values": {"score": -0.25},
+    "expectedSql": "SELECT id FROM t WHERE score > (-0.25)"
+  },
+  {
+    "id": "valid-single-quote-escaped-no-double-render",
+    "expectOk": true,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["note", "extra"],
+      "properties": {
+        "note": {"type": "string", "description": "备注", "example": "a"},
+        "extra": {"type": "integer", "description": "序号", "example": 1}
+      }
+    },
+    "template": "SELECT #{extra} FROM t WHERE note = #{note}",
+    "values": {"note": "O'Reilly #{extra}", "extra": 7},
+    "expectedSql": "SELECT 7 FROM t WHERE note = 'O''Reilly #{extra}'"
+  },
+  {
+    "id": "valid-date-format-and-enum",
+    "expectOk": true,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dt", "level"],
+      "properties": {
+        "dt": {"type": "string", "format": "date", "description": "日期", "example": "2026-12-01"},
+        "level": {"type": "string", "enum": ["LOW", "HIGH"], "description": "等级"}
+      }
+    },
+    "template": "SELECT id FROM t WHERE dt = #{dt} AND lvl = #{level}",
+    "values": {"dt": "2026-12-11", "level": "HIGH"},
+    "expectedSql": "SELECT id FROM t WHERE dt = '2026-12-11' AND lvl = 'HIGH'"
+  },
+  {
+    "id": "reject-missing-required-param",
+    "expectOk": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["org"],
+      "properties": {"org": {"type": "string", "description": "组织", "example": "A"}}
+    },
+    "template": "SELECT id FROM t WHERE org = #{org}",
+    "values": {},
+    "errorContains": "缺少必填参数"
+  },
+  {
+    "id": "reject-extra-param",
+    "expectOk": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["org"],
+      "properties": {"org": {"type": "string", "description": "组织", "example": "A"}}
+    },
+    "template": "SELECT id FROM t WHERE org = #{org}",
+    "values": {"org": "A", "hack": 1},
+    "errorContains": "不允许的参数"
+  },
+  {
+    "id": "reject-bool-as-integer",
+    "expectOk": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["n"],
+      "properties": {"n": {"type": "integer", "description": "整数", "example": 1}}
+    },
+    "template": "SELECT id FROM t LIMIT #{n}",
+    "values": {"n": true},
+    "errorContains": "必须是整数"
+  },
+  {
+    "id": "reject-float-as-integer",
+    "expectOk": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["n"],
+      "properties": {"n": {"type": "integer", "description": "整数", "example": 1}}
+    },
+    "template": "SELECT id FROM t LIMIT #{n}",
+    "values": {"n": 3.0},
+    "errorContains": "必须是整数"
+  },
+  {
+    "id": "reject-bool-as-number",
+    "expectOk": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x"],
+      "properties": {"x": {"type": "number", "description": "数字", "example": 1.5}}
+    },
+    "template": "SELECT id FROM t WHERE x = #{x}",
+    "values": {"x": false},
+    "errorContains": "必须是数字"
+  },
+  {
+    "id": "reject-string-backslash",
+    "expectOk": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["q"],
+      "properties": {"q": {"type": "string", "description": "关键字", "example": "ok"}}
+    },
+    "template": "SELECT id FROM t WHERE q = #{q}",
+    "values": {"q": "abc\\' OR 1=1"},
+    "errorContains": "反斜杠"
+  },
+  {
+    "id": "reject-string-newline",
+    "expectOk": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["q"],
+      "properties": {"q": {"type": "string", "description": "关键字", "example": "ok"}}
+    },
+    "template": "SELECT id FROM t WHERE q = #{q}",
+    "values": {"q": "a\nb"},
+    "errorContains": "控制字符"
+  },
+  {
+    "id": "reject-string-comment-and-semicolon",
+    "expectOk": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["q"],
+      "properties": {"q": {"type": "string", "description": "关键字", "example": "ok"}}
+    },
+    "template": "SELECT id FROM t WHERE q = #{q}",
+    "values": {"q": "a; DROP TABLE t--"},
+    "errorContains": "不允许包含"
+  },
+  {
+    "id": "reject-string-block-comment",
+    "expectOk": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["q"],
+      "properties": {"q": {"type": "string", "description": "关键字", "example": "ok"}}
+    },
+    "template": "SELECT id FROM t WHERE q = #{q}",
+    "values": {"q": "a /* evil */"},
+    "errorContains": "/*"
+  },
+  {
+    "id": "reject-invalid-calendar-date",
+    "expectOk": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dt"],
+      "properties": {"dt": {"type": "string", "format": "date", "description": "日期", "example": "2026-01-01"}}
+    },
+    "template": "SELECT id FROM t WHERE dt = #{dt}",
+    "values": {"dt": "2026-02-30"},
+    "errorContains": "有效日期"
+  },
+  {
+    "id": "reject-exceeds-max-length",
+    "expectOk": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["s"],
+      "properties": {"s": {"type": "string", "maxLength": 4, "description": "短码", "example": "ab"}}
+    },
+    "template": "SELECT id FROM t WHERE s = #{s}",
+    "values": {"s": "abcdef"},
+    "errorContains": "长度不能超过 4"
+  },
+  {
+    "id": "reject-below-minimum",
+    "expectOk": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["n"],
+      "properties": {"n": {"type": "integer", "minimum": 10, "description": "下限", "example": 10}}
+    },
+    "template": "SELECT id FROM t LIMIT #{n}",
+    "values": {"n": 5},
+    "errorContains": "不能小于 10"
+  },
+  {
+    "id": "reject-above-maximum",
+    "expectOk": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["n"],
+      "properties": {"n": {"type": "number", "maximum": 1.0, "description": "比例", "example": 0.5}}
+    },
+    "template": "SELECT id FROM t WHERE r <= #{n}",
+    "values": {"n": 1.2},
+    "errorContains": "不能大于 1.0"
+  },
+  {
+    "id": "reject-enum-mismatch",
+    "expectOk": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lvl"],
+      "properties": {"lvl": {"type": "string", "enum": ["A", "B"], "description": "级别"}}
+    },
+    "template": "SELECT id FROM t WHERE lvl = #{lvl}",
+    "values": {"lvl": "C"},
+    "errorContains": "之一"
+  },
+  {
+    "id": "reject-optional-placeholder-in-template",
+    "expectOk": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["org"],
+      "properties": {"org": {"type": "string", "description": "组织", "example": "A"}}
+    },
+    "template": "SELECT id FROM t WHERE org = #{org?}",
+    "values": {"org": "A"},
+    "errorContains": "不支持可选占位符"
+  },
+  {
+    "id": "reject-quoted-placeholder-in-template",
+    "expectOk": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["org"],
+      "properties": {"org": {"type": "string", "description": "组织", "example": "A"}}
+    },
+    "template": "SELECT id FROM t WHERE org = '#{org}'",
+    "values": {"org": "A"},
+    "errorContains": "不能放在引号里"
+  },
+  {
+    "id": "reject-semicolon-in-template",
+    "expectOk": false,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["org"],
+      "properties": {"org": {"type": "string", "description": "组织", "example": "A"}}
+    },
+    "template": "SELECT id FROM t WHERE org = #{org}; SELECT 1",
+    "values": {"org": "A"},
+    "errorContains": "只允许单条语句"
+  }
+]

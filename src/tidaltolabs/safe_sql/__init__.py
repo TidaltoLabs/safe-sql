@@ -1,0 +1,80 @@
+"""tidaltolabs-safe-sql 公开 API 导出入口。"""
+
+from .ast_guard import (
+    DEFAULT_CATALOG,
+    QueryStaticResult,
+    SpaceTable,
+    check_query_static,
+    parse_single_sql,
+    selects_star,
+    table_references,
+    used_columns,
+)
+from .contracts import (
+    ACCESS_ERROR_CODES,
+    CONNECTION_ERROR_CODES,
+    load_golden_cases,
+    summarize_db_error,
+)
+from .schema import (
+    DEFAULT_MAX_LENGTH,
+    INT64_MAX,
+    INT64_MIN,
+    MAX_DESCRIPTION_LENGTH,
+    MAX_ENUM_VALUES,
+    MAX_LENGTH_LIMIT,
+    MAX_PARAMS,
+    PARAM_TYPES,
+    build_example_values,
+    check_scalar_param,
+    check_string_chars,
+    coerce_params,
+    pick_example_value,
+    validate_params_schema,
+)
+from .template import (
+    FORBIDDEN_TEMPLATE_TOKENS,
+    MAX_TEMPLATE_LENGTH,
+    PLACEHOLDER_RE,
+    render_literal,
+    render_template,
+    validate_template,
+)
+
+__version__ = "0.1.0"
+
+__all__ = [
+    "ACCESS_ERROR_CODES",
+    "CONNECTION_ERROR_CODES",
+    "DEFAULT_CATALOG",
+    "DEFAULT_MAX_LENGTH",
+    "FORBIDDEN_TEMPLATE_TOKENS",
+    "INT64_MAX",
+    "INT64_MIN",
+    "MAX_DESCRIPTION_LENGTH",
+    "MAX_ENUM_VALUES",
+    "MAX_LENGTH_LIMIT",
+    "MAX_PARAMS",
+    "MAX_TEMPLATE_LENGTH",
+    "PARAM_TYPES",
+    "PLACEHOLDER_RE",
+    "QueryStaticResult",
+    "SpaceTable",
+    "__version__",
+    "build_example_values",
+    "check_query_static",
+    "check_scalar_param",
+    "check_string_chars",
+    "coerce_params",
+    "load_golden_cases",
+    "parse_single_sql",
+    "pick_example_value",
+    "render_literal",
+    "render_template",
+    "selects_star",
+    "summarize_db_error",
+    "table_references",
+    "used_columns",
+    "validate_params_schema",
+    "validate_template",
+]

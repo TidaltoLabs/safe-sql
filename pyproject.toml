@@ -1,0 +1,93 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tidaltolabs-safe-sql"
+version = "0.1.0"
+description = "参数化 SQL 模板校验、类型强约束字面量渲染、sqlglot AST 静态沙箱与报错脱敏摘要工具包（跨语言黄金契约底座）"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+authors = [
+  { name = "TidaltoLabs" },
+]
+keywords = [
+  "sql",
+  "sqlglot",
+  "sql-injection",
+  "template",
+  "mcp",
+  "tidaltolabs",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Database",
+  "Topic :: Security",
+  "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+ast = [
+  "sqlglot>=25.0.0",
+]
+dev = [
+  "pytest>=8.0",
+  "pytest-cov>=5.0",
+  "ruff>=0.8",
+  "mypy>=1.11",
+  "sqlglot>=25.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/TidaltoLabs/safe-sql"
+Repository = "https://github.com/TidaltoLabs/safe-sql"
+Issues = "https://github.com/TidaltoLabs/safe-sql/issues"
+Changelog = "https://github.com/TidaltoLabs/safe-sql/blob/main/CHANGELOG.md"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tidaltolabs"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/src",
+  "/tests",
+  "/README.md",
+  "/CHANGELOG.md",
+  "/LICENSE",
+  "/NOTICE",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["tidaltolabs.safe_sql"]
+
+[tool.coverage.report]
+fail_under = 85
+show_missing = true
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+namespace_packages = true
+explicit_package_bases = true
+mypy_path = ["src"]
