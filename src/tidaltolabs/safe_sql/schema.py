@@ -27,6 +27,8 @@ MAX_LENGTH_LIMIT = 1000
 MAX_DESCRIPTION_LENGTH = 300
 INT64_MIN = -(2**63)
 INT64_MAX = 2**63 - 1
+FLOAT_ABS_MAX = 1e18
+FLOAT_ABS_MIN = 1e-18
 
 # 字符串参数值中严禁出现的高危 SQL 片段
 FORBIDDEN_VALUE_TOKENS: tuple[str, ...] = ("/*", "*/", "--", ";")
@@ -42,7 +44,9 @@ def _is_number(value: Any, ptype: str) -> bool:
         return isinstance(value, int) and INT64_MIN <= value <= INT64_MAX
     if isinstance(value, int):
         return INT64_MIN <= value <= INT64_MAX
-    return isinstance(value, float) and math.isfinite(value)
+    if isinstance(value, float) and math.isfinite(value):
+        return value == 0.0 or (FLOAT_ABS_MIN <= abs(value) <= FLOAT_ABS_MAX)
+    return False
 
 
 def pick_example_value(prop: dict[str, Any]) -> Any:
@@ -107,8 +111,11 @@ def check_scalar_param(name: str, prop: dict[str, Any], value: Any, *, check_enu
     elif ptype == "number":
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"参数 {name} 必须是数字")
-        if isinstance(value, float) and not math.isfinite(value):
-            raise ValueError(f"参数 {name} 不能是 NaN 或无穷大")
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValueError(f"参数 {name} 不能是 NaN 或无穷大")
+            if value != 0.0 and (abs(value) > FLOAT_ABS_MAX or abs(value) < FLOAT_ABS_MIN):
+                raise ValueError(f"参数 {name} 超出允许的浮点数数量级范围")
         if isinstance(value, int) and not INT64_MIN <= value <= INT64_MAX:
             raise ValueError(f"参数 {name} 超出数字范围")
     else:  # boolean

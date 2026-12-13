@@ -18,6 +18,8 @@ from .contracts import (
 )
 from .schema import (
     DEFAULT_MAX_LENGTH,
+    FLOAT_ABS_MAX,
+    FLOAT_ABS_MIN,
     INT64_MAX,
     INT64_MIN,
     MAX_DESCRIPTION_LENGTH,
@@ -41,13 +43,15 @@ from .template import (
     validate_template,
 )
 
-__version__ = "0.1.0"
+__version__ = "1.0.0b2"
 
 __all__ = [
     "ACCESS_ERROR_CODES",
     "CONNECTION_ERROR_CODES",
     "DEFAULT_CATALOG",
     "DEFAULT_MAX_LENGTH",
+    "FLOAT_ABS_MAX",
+    "FLOAT_ABS_MIN",
     "FORBIDDEN_TEMPLATE_TOKENS",
     "INT64_MAX",
     "INT64_MIN",

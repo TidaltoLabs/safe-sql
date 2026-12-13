@@ -12,6 +12,8 @@ from typing import Any
 from .schema import NAME_RE, coerce_params, validate_params_schema
 
 PLACEHOLDER_RE = re.compile(r"#\{([^{}]*)\}")
+# PostgreSQL 允许任意非空白/非控制符 Unicode 美元引号标签（如 $$、$tag$、$中$）
+_DOLLAR_QUOTE_RE = re.compile(r"\$[^$\s'\"`(),;]*\$")
 MAX_TEMPLATE_LENGTH = 8000
 
 # 剥离合法占位符后，模板原文严禁出现的高危字符或注释前缀
@@ -72,6 +74,8 @@ def validate_template(sql_template: Any, params_schema: Any) -> list[str]:
     for token, label in FORBIDDEN_TEMPLATE_TOKENS:
         if token in rest:
             problems.append(f"SQL 模板不允许出现{label}")
+    if _DOLLAR_QUOTE_RE.search(rest):
+        problems.append("SQL 模板不允许出现美元引号标记（$$ / $tag$）")
 
     properties = params_schema.get("properties") if isinstance(params_schema, dict) else None
     if isinstance(properties, dict):

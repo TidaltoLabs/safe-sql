@@ -250,3 +250,162 @@ def test_summarize_db_error_masks_topology() -> None:
     assert "192.168.10.220" not in masked
     assert "secret:8080" not in masked
     assert "<内部地址>" in masked
+
+
+def test_m01_safe_sql_adversarial_hardening() -> None:
+    """验证 M01 安全加固：CTE 作用域遮蔽绕过、ROW/ARRAY(*)、锁子句、NATURAL JOIN、$$ 引号与 IPv6/SQLSTATE 脱敏。"""
+    import tidaltolabs.safe_sql as pkg
+
+    assert pkg.__version__ == "1.0.0b2"
+    schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["org"],
+        "properties": {"org": {"type": "string", "description": "组织", "example": "一厂"}},
+    }
+    tables = _sample_tables()
+
+    # 1. 同名 CTE 遮蔽未授权物理表绕过必须被拦截（自引用与未递归右支均拒绝）
+    shadow_res = check_query_static(
+        "WITH secret_tbl AS (SELECT id FROM secret_tbl WHERE name = #{org}) SELECT id FROM secret_tbl",
+        schema,
+        tables,
+    )
+    assert not shadow_res.ok and "不在本空间内的表" in shadow_res.problems[0]
+
+    # 锚点分支非法自引用同样拒收，合法 WITH RECURSIVE（锚点查空间表，递归右支自引用）放行
+    bad_rec = check_query_static(
+        "WITH RECURSIVE r AS (SELECT id FROM r UNION ALL SELECT id FROM dim_org WHERE name = #{org}) SELECT id FROM r",
+        schema,
+        tables,
+    )
+    assert not bad_rec.ok and "不在本空间内的表" in bad_rec.problems[0]
+
+    ok_rec = check_query_static(
+        "WITH RECURSIVE r AS (SELECT id FROM dim_org WHERE name = #{org} "
+        "UNION ALL SELECT r.id FROM r) SELECT id FROM r",
+        schema,
+        tables,
+    )
+    assert ok_rec.ok
+
+    # 2. blocked_columns 大写自动归一化 + 非 SELECT 位置的 Star（ROW(*)/ARRAY(*)）+ NATURAL JOIN + FOR UPDATE
+    upper_blocked = [
+        SpaceTable(201, "sec_tbl", "sec_tbl", "dws", "lakehouse", "sr-prod", frozenset({"ID_CARD"}))
+    ]
+    assert not check_query_static(
+        "SELECT id_card FROM sec_tbl WHERE org = #{org}", schema, upper_blocked
+    ).ok
+    assert selects_star(parse_single_sql("SELECT ROW(*) FROM t")) is True
+    assert selects_star(parse_single_sql("SELECT ARRAY(*) FROM t")) is True
+    assert not check_query_static(
+        "SELECT ROW(*) FROM sec_tbl WHERE org = #{org}", schema, upper_blocked
+    ).ok
+
+    nat_res = check_query_static(
+        "SELECT d.org_id FROM dws_health_summary d NATURAL JOIN dim_org WHERE d.org_name = #{org}",
+        schema,
+        tables,
+    )
+    assert not nat_res.ok and "NATURAL JOIN" in nat_res.problems[0]
+
+    lock_res = check_query_static("SELECT id FROM dim_org WHERE name = #{org} FOR UPDATE", schema, tables)
+    assert not lock_res.ok and "写操作" in lock_res.problems[0]
+
+    # 3. 带 schema 限定列名重写时不注入同表名别名冲突，也不破坏 dws.dws_health_summary.org_id
+    qual_res = check_query_static(
+        "SELECT dws.dws_health_summary.org_id FROM dws.dws_health_summary WHERE org_name = #{org}",
+        schema,
+        tables,
+    )
+    assert qual_res.ok and qual_res.explain_sql is not None
+    assert "AS `dws_health_summary`" not in qual_res.explain_sql
+
+    # 4. PostgreSQL $$ / $tag$ 美元引号拦截 + 极端浮点数数量级守卫
+    dollar_errs = validate_template("SELECT id FROM dim_org WHERE name = $$#{org}$$", schema)
+    assert any("美元引号" in e for e in dollar_errs)
+    assert any("美元引号" in e for e in validate_template("SELECT $tag$abc$tag$ FROM t WHERE x = #{org}", schema))
+
+    num_schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["val"],
+        "properties": {"val": {"type": "number", "description": "数值", "example": 1.0}},
+    }
+    assert coerce_params(num_schema, {"val": 0.0})["val"] == 0.0
+    assert coerce_params(num_schema, {"val": 1e-7})["val"] == pytest.approx(1e-7)
+    with pytest.raises(ValueError, match="数量级"):
+        coerce_params(num_schema, {"val": 1e-300})
+    with pytest.raises(ValueError, match="数量级"):
+        coerce_params(num_schema, {"val": 1e300})
+
+    # 5. IPv6 / user@host 脱敏与 PG SQLSTATE 归类
+    masked_ipv6 = summarize_db_error(RuntimeError("connect failed for admin@db.internal at [2001:db8::1]:5432"))
+    assert "2001:db8::1" not in masked_ipv6
+    assert "admin@db.internal" not in masked_ipv6
+    assert "<内部地址>" in masked_ipv6
+
+    class _PgConnErr(Exception):
+        pgcode = "08006"
+
+    class _PgAuthErr(Exception):
+        sqlstate = "28P01"
+
+    class _PgPrivErr(Exception):
+        sqlstate = "42501"
+
+    assert "连接失败" in summarize_db_error(_PgConnErr("conn down"))
+    assert "没有权限" in summarize_db_error(_PgAuthErr("bad pw"))
+    assert "没有权限" in summarize_db_error(_PgPrivErr("permission denied"))
+
+    # 6. 复审补测：Unicode 美元引号（$中$）、PG 整行引用绕过、压缩 IPv6、极值 minimum 与 3 分支递归 CTE
+    unicode_dollar = validate_template("SELECT $中$#{org}$中$ AS x FROM dim_org", schema)
+    assert any("美元引号" in e for e in unicode_dollar)
+
+    pg_whole_row = check_query_static(
+        "SELECT row_to_json(u) FROM sec_tbl u WHERE u.org = #{org}",
+        schema,
+        upper_blocked,
+        dialect="postgres",
+    )
+    assert not pg_whole_row.ok and "整行引用" in pg_whole_row.problems[0]
+    pg_tbl_row = check_query_static(
+        "SELECT to_jsonb(sec_tbl) FROM sec_tbl WHERE org = #{org}",
+        schema,
+        upper_blocked,
+        dialect="postgres",
+    )
+    assert not pg_tbl_row.ok and "整行引用" in pg_tbl_row.problems[0]
+
+    for ipv6_raw in (
+        "::1",
+        "::ffff:10.0.0.5",
+        "::FFFF:10.0.0.5",
+        "fe80::",
+        "fe80::1:2",
+        "2001:db8::8a2e:370:7334",
+    ):
+        m = summarize_db_error(RuntimeError(f"connect failed on {ipv6_raw} port 5432"))
+        assert ipv6_raw not in m and "<内部地址>" in m and ".0.0.5" not in m and "7334" not in m
+
+    bad_min_probs = validate_params_schema(
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {"v": {"type": "number", "description": "num", "minimum": 1e100}},
+        }
+    )
+    assert bad_min_probs
+
+    rec3 = check_query_static(
+        (
+            "WITH RECURSIVE r AS ("
+            "SELECT id FROM dim_org WHERE name = #{org} "
+            "UNION ALL SELECT r.id FROM r "
+            "UNION ALL SELECT r.id FROM r"
+            ") SELECT id FROM r"
+        ),
+        schema,
+        tables,
+    )
+    assert rec3.ok

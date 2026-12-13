@@ -71,15 +71,67 @@ def parse_single_sql(sql: str, *, dialect: str = "starrocks") -> Any:
     return stmts[0]
 
 
-def table_references(tree: Any) -> list[Any]:
-    """提取 SQL AST 中的真实表引用（仅排除匿名 CTE 同名引用；表函数或无名表 fail-closed 拒收）。"""
+def _visible_ctes_for_table(table_node: Any) -> set[str]:
+    """沿着 AST 祖先链收集指定 Table 节点当前作用域内合法可见的小写 CTE 名称。
+
+    规则：
+    1. 位于某查询体（非其 `with_` 子句内部）时，该查询同级 `WITH` 中所有 CTE 均可见；
+    2. 位于某 `WITH` 的第 `idx` 个 CTE 内部时，仅允许引用前序 CTE `expressions[:idx]`；
+    3. 仅当声明了 `WITH RECURSIVE` 且引用处于 `UNION` 右侧递归分支（`expression`）时，才允许自引用当前 CTE。
+    """
     _, exp = _require_sqlglot()
-    cte_names = {c.alias_or_name.lower() for c in tree.find_all(exp.CTE)}
+    visible: set[str] = set()
+    child: Any = table_node
+    cur: Any = table_node.parent
+    while cur is not None:
+        with_node = cur.args.get("with_") if hasattr(cur, "args") else None
+        if with_node is not None and child is not with_node and isinstance(with_node, exp.With):
+            for cte in with_node.expressions:
+                if cte.alias_or_name:
+                    visible.add(cte.alias_or_name.lower())
+        if isinstance(cur, exp.With) and isinstance(child, exp.CTE):
+            exprs = list(cur.expressions)
+            try:
+                idx = exprs.index(child)
+            except ValueError:
+                idx = 0
+            for prev_cte in exprs[:idx]:
+                if prev_cte.alias_or_name:
+                    visible.add(prev_cte.alias_or_name.lower())
+            if cur.args.get("recursive") and child.alias_or_name:
+                cte_body = child.this
+                while isinstance(cte_body, (exp.Paren, exp.Subquery)):
+                    cte_body = cte_body.this
+                if isinstance(cte_body, exp.Union):
+                    # sqlglot 对 A UNION ALL B UNION ALL C 构造成左结合树：
+                    # 最左非 Union 叶子是锚点分支，其余右臂（包含中间 UNION 分支）均属于可自引用的递归分支。
+                    rec_arms: list[Any] = []
+                    u_node: Any = cte_body
+                    while isinstance(u_node, exp.Union):
+                        rec_arms.append(u_node.expression)
+                        left = u_node.this
+                        while isinstance(left, (exp.Paren, exp.Subquery)):
+                            left = left.this
+                        u_node = left
+                    probe: Any = table_node
+                    while probe is not None and probe is not child:
+                        if any(probe is arm for arm in rec_arms):
+                            visible.add(child.alias_or_name.lower())
+                            break
+                        probe = probe.parent
+        child = cur
+        cur = cur.parent
+    return visible
+
+
+def table_references(tree: Any) -> list[Any]:
+    """提取 SQL AST 中的真实表引用（仅排除当前作用域合法可见的 CTE；表函数或无名表 fail-closed 拒收）。"""
+    _, exp = _require_sqlglot()
     refs: list[Any] = []
     for t in tree.find_all(exp.Table):
         if not t.name or not isinstance(t.this, exp.Identifier):
             raise ValueError("不支持表函数或无名表引用（如 FILES(...)），只能直接引用资产表")
-        if not t.db and not t.catalog and t.name.lower() in cte_names:
+        if not t.db and not t.catalog and t.name.lower() in _visible_ctes_for_table(t):
             continue
         refs.append(t)
     return refs
@@ -97,12 +149,12 @@ def used_columns(tree: Any) -> set[str]:
 
 
 def selects_star(tree: Any) -> bool:
-    """判断任意 SELECT 投影列中是否包含 `*` 或 `alias.*`（忽略 `COUNT(*)` 聚合函数内参数）。"""
+    """判断 AST 任意位置是否包含非 `COUNT(*)` 的 `*` 展开（覆盖 `SELECT *`、`t.*`、`ROW(*)`、`ARRAY(*)` 等）。"""
     _, exp = _require_sqlglot()
-    for sel in tree.find_all(exp.Select):
-        for item in sel.expressions:
-            if isinstance(item, exp.Star) or (isinstance(item, exp.Column) and isinstance(item.this, exp.Star)):
-                return True
+    for star in tree.find_all(exp.Star):
+        if isinstance(star.parent, exp.Count):
+            continue
+        return True
     return False
 
 
@@ -157,9 +209,20 @@ def check_query_static(
     if not isinstance(tree, exp.Query):
         result.problems.append(f"固定查询只能是查询（SELECT / WITH），当前是 {tree.key.upper()}")
         return result
-    dml = (exp.Insert, exp.Update, exp.Delete, exp.Merge, exp.Create, exp.Drop, exp.Alter, exp.Command, exp.Into)
+    dml = (
+        exp.Insert,
+        exp.Update,
+        exp.Delete,
+        exp.Merge,
+        exp.Create,
+        exp.Drop,
+        exp.Alter,
+        exp.Command,
+        exp.Into,
+        exp.Lock,
+    )
     if any(True for _ in tree.find_all(*dml)):
-        result.problems.append("固定查询含写操作、DDL 或 INTO 子句")
+        result.problems.append("固定查询含写操作、DDL、锁子句或 INTO 子句")
         return result
     for w in tree.find_all(exp.With):
         if w.parent is not tree:
@@ -192,7 +255,7 @@ def check_query_static(
     referenced: dict[int, SpaceTable] = {t.asset_id: t for _, t in pairs}
     blocked: set[str] = set()
     for t in referenced.values():
-        blocked |= set(t.blocked_columns)
+        blocked |= {c.lower() for c in t.blocked_columns if c}
     bad = sorted(used_columns(tree) & blocked)
     if bad:
         result.problems.append(
@@ -200,6 +263,30 @@ def check_query_static(
         )
     if blocked and selects_star(tree):
         result.problems.append("引用的表含 identifier / pii / secret 级别的列，不能 SELECT *，请列出需要的字段")
+    # 拦截 PostgreSQL 整行引用（如 SELECT u / row_to_json(u) / to_jsonb(users)）：
+    # 无 table 限定符且列名等于含敏感列物理表的表名/别名时按 fail-closed 拒收，防止整行脱敏列外泄。
+    sensitive_table_idents: set[str] = set()
+    for ref, tbl in pairs:
+        if tbl.blocked_columns:
+            if ref.alias:
+                sensitive_table_idents.add(str(ref.alias).lower())
+            if ref.name:
+                sensitive_table_idents.add(str(ref.name).lower())
+            sensitive_table_idents.add(tbl.table_name.lower())
+            sensitive_table_idents.add(tbl.asset_code.lower())
+    if sensitive_table_idents:
+        for col in tree.find_all(exp.Column):
+            if not col.table and col.name and col.name.lower() in sensitive_table_idents:
+                result.problems.append(
+                    f"引用的表含 identifier / pii / secret 级别的列，禁止整行引用 `{col.name}`，"
+                    "请显式列出需要的非敏感字段"
+                )
+                break
+    if blocked and any(
+        str(j.args.get("method") or j.args.get("kind") or "").upper() == "NATURAL"
+        for j in tree.find_all(exp.Join)
+    ):
+        result.problems.append("引用的表含 identifier / pii / secret 级别的列，不能使用 NATURAL JOIN")
     datasources = {t.datasource_code for t in referenced.values()}
     if len(datasources) > 1 or None in datasources:
         result.problems.append("固定查询引用的表必须属于同一个数据源")
@@ -210,7 +297,7 @@ def check_query_static(
         return result
 
     for ref, tbl in pairs:
-        if not ref.alias:
+        if not ref.alias and ((not ref.db and not ref.catalog) or ref.name.lower() != tbl.table_name.lower()):
             ref.set("alias", exp.TableAlias(this=exp.to_identifier(ref.name, quoted=True)))
         ref.set("catalog", exp.to_identifier(tbl.catalog or default_catalog, quoted=True))
         ref.set("db", exp.to_identifier(tbl.schema, quoted=True))

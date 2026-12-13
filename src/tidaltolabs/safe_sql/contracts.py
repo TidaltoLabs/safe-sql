@@ -7,10 +7,18 @@ import re
 from importlib import resources
 from typing import Any, cast
 
-# 遮盖任何内网 URL、IPv4(:端口)、主机:端口以及驱动提示里的引号主机名，宁可多遮不泄漏拓扑
+# 遮盖任何内网 URL、IPv4/IPv6(:端口)、user@host、主机:端口以及驱动提示里的引号主机名，宁可多遮不泄漏拓扑
 _ADDR_RE = re.compile(
     r"\b\w+://\S+"
+    r"|\[[0-9a-fA-F:]+(?:%[^\]]+)?\](?::\d{2,5})?"
     r"|\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b"
+    r"|(?<![A-Za-z0-9_:])::(?:(?i:ffff:)?(?:\d{1,3}\.){3}\d{1,3}"
+    r"|(?:[0-9a-fA-F]{1,4}:)*[0-9a-fA-F]{1,4})?(?:%[\w.\-]+)?(?![A-Za-z0-9_:])"
+    r"|(?<![A-Za-z0-9_:])(?:[0-9a-fA-F]{1,4}:){1,7}"
+    r"(?::(?:[0-9a-fA-F]{1,4}:)*(?:[0-9a-fA-F]{1,4}|(?i:ffff:)?(?:\d{1,3}\.){3}\d{1,3})?"
+    r"|[0-9a-fA-F]{1,4})(?:%[\w.\-]+)?(?![A-Za-z0-9_:])"
+    r"|'[^'\s]+'@'(?:[^']+)'"
+    r"|[\w.\-]+@[\w.\-]+"
     r"|[\w\-.]+:\d{2,5}\b"
     r"|(?i:\bon\s+)'[^']*'"
 )
@@ -32,6 +40,12 @@ def summarize_db_error(
         return connection_msg
     if code in ACCESS_ERROR_CODES:
         return access_msg
+    sqlstate_raw = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    if isinstance(sqlstate_raw, str):
+        if sqlstate_raw.startswith("08"):
+            return connection_msg
+        if sqlstate_raw.startswith("28") or sqlstate_raw == "42501":
+            return access_msg
     raw = str(orig).strip()
     line = raw.splitlines()[0] if raw else type(exc).__name__
     return _ADDR_RE.sub("<内部地址>", line)[:300]

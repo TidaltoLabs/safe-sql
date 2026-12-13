@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.0-beta.2] - 2026-12-13
+
+### 变更
+- **全仓版本对齐**：统一并入 `TidaltoLabs/agent-kit` `v1.0.0-beta.2`（PEP 440 `1.0.0b2`）预发布频道，与 `agent-protocol`、`agent-llm`、`agent-core`、`agent-runtime`、`agent-plugins` 保持同版协同。
+
+### 修复与加固
+- **模板与参数安全加固（`template.py` & `schema.py`）**：
+  - `validate_template()` 拦截任意 Unicode 美元引号标签（如 `$$`、`$tag$`、`$中$`），防止在 PostgreSQL 等方言下通过美元引号标签包裹占位符实现字面量逃逸；
+  - `validate_params_schema()` 与 `coerce_params()` 对浮点数值及 `minimum`/`maximum` 统一执行有限值与 `FLOAT_ABS_MIN`~`FLOAT_ABS_MAX` 数量级校验，阻止极端浮点触发渲染失败；
+- **AST 静态沙箱增强（`ast_guard.py`）**：
+  - 将 `blocked_columns` 自动小写归一化，扩展 `selects_star()` 捕获 `ROW(*)`、`ARRAY(*)` 等任意位置星号展开，禁止含敏感列查询使用 `NATURAL JOIN` 或 PostgreSQL 整行引用（如 `SELECT u`、`row_to_json(u)`）；
+  - 修复 `WITH` 作用域遮蔽空间表未授权引用与单/多分支 `WITH RECURSIVE` 合法自引用边界，补齐 `exp.Lock`（`FOR UPDATE`）与外层写/DDL 子句拦截，并修复带 schema 限定列名改写冲突；
+- **错误摘要脱敏（`contracts.py`）**：强化 `summarize_db_error()` 对压缩 IPv6（如 `::1`、`::ffff:10.0.0.5`、`fe80::`）、`user@host` 及 PostgreSQL `sqlstate`/`pgcode`（`08*`/`28*`/`42501`）的网络与权限错误收敛。
+
 ## [0.1.0] - 2026-12-11
 
 ### Added
