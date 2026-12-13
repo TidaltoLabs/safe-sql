@@ -65,6 +65,10 @@ def _has_unquoted_dollar_quote(text: str) -> bool:
             else:
                 out.append(ch)
         else:
+            # 兼容 MySQL/StarRocks 反斜杠转义（如 \' / \" / \\）
+            if ch == "\\" and quote in ("'", '"') and i + 1 < n:
+                i += 2
+                continue
             # 处理标准 SQL 双写引号转义 ''
             if ch == quote:
                 if i + 1 < n and text[i + 1] == quote:

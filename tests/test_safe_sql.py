@@ -256,7 +256,7 @@ def test_m01_safe_sql_adversarial_hardening() -> None:
     """验证 M01 安全加固：CTE 作用域遮蔽绕过、ROW/ARRAY(*)、锁子句、NATURAL JOIN、$$ 引号与 IPv6/SQLSTATE 脱敏。"""
     import tidaltolabs.safe_sql as pkg
 
-    assert pkg.__version__ == "1.0.0b3"
+    assert pkg.__version__ == "1.0.0b4"
     schema = {
         "type": "object",
         "additionalProperties": False,
