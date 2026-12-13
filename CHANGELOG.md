@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.0-beta.4] - 2026-12-13
+
+### 修复与加固
+- **AST 与方言精准化**：将整行复合值拦截限定于 `postgres`/`postgresql`/`duckdb` 方言；放行合法 `EXISTS (SELECT * ...)` 子查询；`default_catalog` 允许 `None`；
+- **词法与错误脱敏收敛**：`_has_unquoted_dollar_quote` 兼容 MySQL/StarRocks 反斜杠转义（`\'`/`\"`/`\\`）；收紧 `summarize_db_error()` 的 `_ADDR_RE` 正则避免误脱敏时间戳或库表名。
+
 ## [1.0.0-beta.3] - 2026-12-13
 
 ### 变更
