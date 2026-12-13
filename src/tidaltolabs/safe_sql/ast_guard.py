@@ -148,17 +148,38 @@ def used_columns(tree: Any) -> set[str]:
     return used
 
 
+_WHOLE_ROW_DIALECTS: frozenset[str] = frozenset({"postgres", "postgresql", "duckdb"})
+_TWO_PART_DIALECTS: frozenset[str] = frozenset({"postgres", "postgresql", "mysql", "sqlite", "clickhouse"})
+
+
+def _is_exists_top_projection(node: Any, exp: Any) -> bool:
+    """判断节点是否直属于 EXISTS(...) 顶层 SELECT（含 UNION 分支）投影，不包含更深层嵌套子查询。"""
+    cur = node.parent
+    # 放行 EXISTS (SELECT u.* ...) 中 Column(this=Star) 的包裹层
+    if isinstance(cur, exp.Column):
+        cur = cur.parent
+    if not isinstance(cur, exp.Select):
+        return False
+    # 沿顶层集合运算（UNION/INTERSECT/EXCEPT）向上追溯至直接父节点，绝不越过 Subquery
+    parent = cur.parent
+    while isinstance(parent, exp.Union):
+        parent = parent.parent
+    return isinstance(parent, exp.Exists)
+
+
 def selects_star(tree: Any) -> bool:
-    """判断 AST 任意位置是否包含非 `COUNT(*)` 的 `*` 展开（覆盖 `SELECT *`、`t.*`、`ROW(*)`、`ARRAY(*)` 等）。"""
+    """判断 AST 任意位置是否包含非 `COUNT(*)` / 非 `EXISTS (SELECT * / t.* ...)` 的 `*` 展开。"""
     _, exp = _require_sqlglot()
     for star in tree.find_all(exp.Star):
         if isinstance(star.parent, exp.Count):
+            continue
+        if _is_exists_top_projection(star, exp):
             continue
         return True
     return False
 
 
-def _match_tables(ref: Any, tables: Sequence[SpaceTable], default_catalog: str) -> list[SpaceTable]:
+def _match_tables(ref: Any, tables: Sequence[SpaceTable], default_catalog: str | None) -> list[SpaceTable]:
     name = str(ref.name).lower()
     db = str(ref.db).lower() if ref.db else None
     catalog = str(ref.catalog).lower() if ref.catalog else None
@@ -168,7 +189,8 @@ def _match_tables(ref: Any, tables: Sequence[SpaceTable], default_catalog: str) 
             continue
         if db is not None and (t.schema is None or t.schema.lower() != db):
             continue
-        if catalog is not None and (t.catalog or default_catalog).lower() != catalog:
+        eff_cat = t.catalog or default_catalog
+        if catalog is not None and (eff_cat is None or eff_cat.lower() != catalog):
             continue
         hits.append(t)
     return hits
@@ -180,7 +202,7 @@ def check_query_static(
     tables: Sequence[SpaceTable],
     *,
     dialect: str = "starrocks",
-    default_catalog: str = DEFAULT_CATALOG,
+    default_catalog: str | None = DEFAULT_CATALOG,
 ) -> QueryStaticResult:
     """对参数化固定查询执行端到端静态校验并生成三段反引号全限定 EXPLAIN SQL。
 
@@ -200,9 +222,13 @@ def check_query_static(
     except ValueError as e:
         return QueryStaticResult(problems=[f"用示例值渲染模板失败：{e}"])
 
+    eff_dialect = (dialect or "starrocks").strip().lower()
+    sqlglot_dialect = "postgres" if eff_dialect == "postgresql" else eff_dialect
+    eff_default_catalog = None if eff_dialect in _TWO_PART_DIALECTS else default_catalog
+
     result = QueryStaticResult(example_sql=example_sql)
     try:
-        tree = parse_single_sql(example_sql, dialect=dialect)
+        tree = parse_single_sql(example_sql, dialect=sqlglot_dialect)
     except Exception as e:
         result.problems.append(f"SQL 无法解析：{_first_line(e)}")
         return result
@@ -241,7 +267,7 @@ def check_query_static(
     pairs: list[tuple[Any, SpaceTable]] = []
     for ref in refs:
         label = ".".join(p for p in (ref.catalog, ref.db, ref.name) if p)
-        hits = _match_tables(ref, tables, default_catalog)
+        hits = _match_tables(ref, tables, eff_default_catalog)
         if not hits:
             result.problems.append(f"引用了不在本空间内的表 {label}")
         elif len(hits) > 1:
@@ -263,25 +289,26 @@ def check_query_static(
         )
     if blocked and selects_star(tree):
         result.problems.append("引用的表含 identifier / pii / secret 级别的列，不能 SELECT *，请列出需要的字段")
-    # 拦截 PostgreSQL 整行引用（如 SELECT u / row_to_json(u) / to_jsonb(users)）：
-    # 无 table 限定符且列名等于含敏感列物理表的表名/别名时按 fail-closed 拒收，防止整行脱敏列外泄。
-    sensitive_table_idents: set[str] = set()
-    for ref, tbl in pairs:
-        if tbl.blocked_columns:
-            if ref.alias:
-                sensitive_table_idents.add(str(ref.alias).lower())
-            if ref.name:
-                sensitive_table_idents.add(str(ref.name).lower())
-            sensitive_table_idents.add(tbl.table_name.lower())
-            sensitive_table_idents.add(tbl.asset_code.lower())
-    if sensitive_table_idents:
-        for col in tree.find_all(exp.Column):
-            if not col.table and col.name and col.name.lower() in sensitive_table_idents:
-                result.problems.append(
-                    f"引用的表含 identifier / pii / secret 级别的列，禁止整行引用 `{col.name}`，"
-                    "请显式列出需要的非敏感字段"
-                )
-                break
+    # 仅在支持整行复合值语法的方言（如 PostgreSQL / DuckDB）拦截无限定整行引用（如 SELECT u / row_to_json(u)），
+    # 避免在 StarRocks / MySQL 方言下误杀合法同名列或别名。
+    if eff_dialect in _WHOLE_ROW_DIALECTS:
+        sensitive_table_idents: set[str] = set()
+        for ref, tbl in pairs:
+            if tbl.blocked_columns:
+                if ref.alias:
+                    sensitive_table_idents.add(str(ref.alias).lower())
+                if ref.name:
+                    sensitive_table_idents.add(str(ref.name).lower())
+                sensitive_table_idents.add(tbl.table_name.lower())
+                sensitive_table_idents.add(tbl.asset_code.lower())
+        if sensitive_table_idents:
+            for col in tree.find_all(exp.Column):
+                if not col.table and col.name and col.name.lower() in sensitive_table_idents:
+                    result.problems.append(
+                        f"引用的表含 identifier / pii / secret 级别的列，禁止整行引用 `{col.name}`，"
+                        "请显式列出需要的非敏感字段"
+                    )
+                    break
     if blocked and any(
         str(j.args.get("method") or j.args.get("kind") or "").upper() == "NATURAL"
         for j in tree.find_all(exp.Join)
@@ -299,10 +326,15 @@ def check_query_static(
     for ref, tbl in pairs:
         if not ref.alias and ((not ref.db and not ref.catalog) or ref.name.lower() != tbl.table_name.lower()):
             ref.set("alias", exp.TableAlias(this=exp.to_identifier(ref.name, quoted=True)))
-        ref.set("catalog", exp.to_identifier(tbl.catalog or default_catalog, quoted=True))
+        # 非三段 Catalog 方言（如 PostgreSQL/MySQL）当表本身未声明 catalog 时不强塞默认 lakehouse
+        eff_cat = tbl.catalog or eff_default_catalog
+        if eff_cat:
+            ref.set("catalog", exp.to_identifier(eff_cat, quoted=True))
+        else:
+            ref.set("catalog", None)
         ref.set("db", exp.to_identifier(tbl.schema, quoted=True))
         ref.set("this", exp.to_identifier(tbl.table_name, quoted=True))
-    result.explain_sql = "EXPLAIN " + tree.sql(dialect=dialect)
+    result.explain_sql = "EXPLAIN " + tree.sql(dialect=sqlglot_dialect)
     result.datasource_code = next(iter(datasources))
     result.asset_ids = sorted(referenced)
     return result

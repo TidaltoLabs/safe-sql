@@ -50,6 +50,32 @@ def _quoted_placeholders(template: str) -> list[str]:
     return found
 
 
+def _has_unquoted_dollar_quote(text: str) -> bool:
+    """仅在非单引号/双引号/反引号字面量外部检测 PG 美元引号（避免误杀 REGEXP_EXTRACT 中的 `$`）。"""
+    out: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is None:
+            if ch in "'\"`":
+                quote = ch
+                out.append(" ")
+            else:
+                out.append(ch)
+        else:
+            # 处理标准 SQL 双写引号转义 ''
+            if ch == quote:
+                if i + 1 < n and text[i + 1] == quote:
+                    i += 2
+                    continue
+                quote = None
+                out.append(" ")
+        i += 1
+    return bool(_DOLLAR_QUOTE_RE.search("".join(out)))
+
+
 def validate_template(sql_template: Any, params_schema: Any) -> list[str]:
     """校验 SQL 模板语法、占位符与 Schema 双向覆盖关系及禁用词法片段。"""
     if not isinstance(sql_template, str) or not sql_template.strip():
@@ -62,7 +88,10 @@ def validate_template(sql_template: Any, params_schema: Any) -> list[str]:
     for m in PLACEHOLDER_RE.finditer(sql_template):
         raw = m.group(1)
         if raw.endswith("?"):
-            problems.append(f"不支持可选占位符 #{{{raw}}}：固定查询的参数都是必填，请去掉问号")
+            problems.append(
+                f"不支持可选占位符 #{{{raw}}}：固定查询不支持 #{{name?}} 语法，"
+                "请在 paramsSchema 中通过非 required + default 定义可选参数"
+            )
         elif not NAME_RE.fullmatch(raw):
             problems.append(f"占位符 #{{{raw}}} 的参数名不合法")
         else:
@@ -74,7 +103,7 @@ def validate_template(sql_template: Any, params_schema: Any) -> list[str]:
     for token, label in FORBIDDEN_TEMPLATE_TOKENS:
         if token in rest:
             problems.append(f"SQL 模板不允许出现{label}")
-    if _DOLLAR_QUOTE_RE.search(rest):
+    if _has_unquoted_dollar_quote(rest):
         problems.append("SQL 模板不允许出现美元引号标记（$$ / $tag$）")
 
     properties = params_schema.get("properties") if isinstance(params_schema, dict) else None
