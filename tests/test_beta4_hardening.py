@@ -124,3 +124,79 @@ def test_summarize_db_error_preserves_time_and_table_names() -> None:
         assert raw_host not in masked
         assert "<内部地址>" in masked
         assert "3rd-" not in masked and "01." not in masked
+
+
+def test_b6_rc_schema_whole_row_two_part_explain_and_constants() -> None:
+    """验证 schema 限定整行引用拦截、两段方言 EXPLAIN 不拼 catalog、常量导出与数值边界。"""
+    import pytest
+
+    import tidaltolabs.safe_sql as safe_sql_pkg
+    from tidaltolabs.safe_sql import (
+        FORBIDDEN_VALUE_TOKENS,
+        NAME_RE,
+        PROP_KEYS,
+        TOP_KEYS,
+        render_literal,
+        validate_params_schema,
+    )
+
+    assert not hasattr(safe_sql_pkg, "DEFAULT_CATALOG")
+    assert TOP_KEYS and PROP_KEYS and NAME_RE and FORBIDDEN_VALUE_TOKENS
+
+    pg_users = SpaceTable(
+        asset_id=2,
+        asset_code="users",
+        table_name="users",
+        schema="public",
+        catalog="prod_cat",
+        datasource_code="pg_main",
+        blocked_columns=frozenset({"password_hash"}),
+    )
+    empty_schema = {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
+
+    # 1. schema 限定整行引用必须被拦截
+    res_whole = check_query_static(
+        "SELECT row_to_json(public.users) FROM public.users",
+        empty_schema,
+        [pg_users],
+        dialect="postgres",
+    )
+    assert not res_whole.ok
+    assert any("整行引用" in p and "public.users" in p for p in res_whole.problems)
+
+    # 2. 合法别名列查询不应误杀，且两段式方言 EXPLAIN 不输出 SpaceTable.catalog
+    res_ok = check_query_static(
+        "SELECT u.id FROM public.users u",
+        empty_schema,
+        [pg_users],
+        dialect="sqlite",
+    )
+    assert res_ok.ok, res_ok.problems
+    assert "prod_cat" not in (res_ok.explain_sql or "")
+
+    # 3. 跨 catalog 歧义报错包含 catalog
+    cat_a = SpaceTable(10, "orders", "orders", "dws", "cat_a", "sr")
+    cat_b = SpaceTable(11, "orders", "orders", "dws", "cat_b", "sr")
+    res_ambig = check_query_static("SELECT id FROM orders", empty_schema, [cat_a, cat_b], dialect="starrocks")
+    assert not res_ambig.ok
+    assert any("cat_a.dws.orders" in p and "cat_b.dws.orders" in p for p in res_ambig.problems)
+
+    # 4. 转义引号内占位符检测 + render_literal bool/负零边界
+    p_schema = {"type": "object", "properties": {"x": {"type": "string", "example": "a"}}, "required": ["x"]}
+    probs_escaped = validate_template("SELECT 'it''s #{x}' FROM t WHERE a = #{x}", p_schema)
+    assert any("不能放在引号里" in p for p in probs_escaped)
+
+    with pytest.raises(ValueError, match="布尔"):
+        render_literal(True, "number")
+    assert render_literal(-0.0, "number") == "0.0"
+
+    # 5. enum 数值等价去重 [1, 1.0]
+    num_probs = validate_params_schema(
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {"n": {"type": "number", "description": "数量", "enum": [1, 1.0], "example": 1}},
+            "required": ["n"],
+        }
+    )
+    assert any("重复取值" in p for p in num_probs)

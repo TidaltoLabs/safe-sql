@@ -13,8 +13,6 @@ from typing import Any
 from .schema import build_example_values, validate_params_schema
 from .template import render_template, validate_template
 
-DEFAULT_CATALOG = "lakehouse"
-
 
 def _require_sqlglot() -> tuple[Any, Any]:
     """按需延迟导入 sqlglot 与表达式模块，缺失时返回清晰的引导错误。"""
@@ -271,8 +269,11 @@ def check_query_static(
         if not hits:
             result.problems.append(f"引用了不在本空间内的表 {label}")
         elif len(hits) > 1:
-            names = "、".join(f"{h.schema}.{h.table_name}" for h in hits)
-            result.problems.append(f"表引用 {label} 有歧义（匹配到 {names}），请写成 库名.表名")
+            names = "、".join(
+                f"{h.catalog}.{h.schema}.{h.table_name}" if h.catalog else f"{h.schema}.{h.table_name}"
+                for h in hits
+            )
+            result.problems.append(f"表引用 {label} 有歧义（匹配到 {names}），请补充目录或库名全限定")
         else:
             pairs.append((ref, hits[0]))
     if result.problems:
@@ -293,6 +294,8 @@ def check_query_static(
     # 避免在 StarRocks / MySQL 方言下误杀合法同名列或别名。
     if eff_dialect in _WHOLE_ROW_DIALECTS:
         sensitive_table_idents: set[str] = set()
+        sensitive_schema_tables: set[tuple[str, str]] = set()
+        explicit_aliases: set[str] = {str(ref.alias).lower() for ref, _ in pairs if ref.alias}
         for ref, tbl in pairs:
             if tbl.blocked_columns:
                 if ref.alias:
@@ -301,11 +304,28 @@ def check_query_static(
                     sensitive_table_idents.add(str(ref.name).lower())
                 sensitive_table_idents.add(tbl.table_name.lower())
                 sensitive_table_idents.add(tbl.asset_code.lower())
-        if sensitive_table_idents:
+                if tbl.schema:
+                    schema_low = tbl.schema.lower()
+                    sensitive_schema_tables.add((schema_low, tbl.table_name.lower()))
+                    sensitive_schema_tables.add((schema_low, tbl.asset_code.lower()))
+                    if ref.name:
+                        sensitive_schema_tables.add((schema_low, str(ref.name).lower()))
+        if sensitive_table_idents or sensitive_schema_tables:
             for col in tree.find_all(exp.Column):
-                if not col.table and col.name and col.name.lower() in sensitive_table_idents:
+                col_name_low = col.name.lower() if col.name else ""
+                if not col_name_low:
+                    continue
+                is_unqualified_whole = not col.table and col_name_low in sensitive_table_idents
+                col_table_low = str(col.table).lower() if col.table else ""
+                is_schema_whole = (
+                    bool(col_table_low)
+                    and col_table_low not in explicit_aliases
+                    and (col_table_low, col_name_low) in sensitive_schema_tables
+                )
+                if is_unqualified_whole or is_schema_whole:
+                    whole_label = f"{col.table}.{col.name}" if col.table else col.name
                     result.problems.append(
-                        f"引用的表含 identifier / pii / secret 级别的列，禁止整行引用 `{col.name}`，"
+                        f"引用的表含 identifier / pii / secret 级别的列，禁止整行引用 `{whole_label}`，"
                         "请显式列出需要的非敏感字段"
                     )
                     break
@@ -326,8 +346,8 @@ def check_query_static(
     for ref, tbl in pairs:
         if not ref.alias and ((not ref.db and not ref.catalog) or ref.name.lower() != tbl.table_name.lower()):
             ref.set("alias", exp.TableAlias(this=exp.to_identifier(ref.name, quoted=True)))
-        # 非三段 Catalog 方言（如 PostgreSQL/MySQL）当表本身未声明 catalog 时不强塞默认 lakehouse
-        eff_cat = tbl.catalog or eff_default_catalog
+        # 两段式方言（如 PostgreSQL/MySQL/SQLite/ClickHouse）即使元数据含 catalog 也不生成三段全限定名
+        eff_cat = None if eff_dialect in _TWO_PART_DIALECTS else (tbl.catalog or eff_default_catalog)
         if eff_cat:
             ref.set("catalog", exp.to_identifier(eff_cat, quoted=True))
         else:

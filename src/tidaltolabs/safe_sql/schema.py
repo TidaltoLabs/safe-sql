@@ -10,6 +10,7 @@ import math
 import re
 import unicodedata
 from datetime import date
+from decimal import Decimal
 from typing import Any
 
 PARAM_TYPES: tuple[str, ...] = ("string", "integer", "number", "boolean")
@@ -189,12 +190,24 @@ def _check_property(name: str, prop: Any, require_example: bool) -> list[str]:
         return problems
 
     if enum is not None:
+        seen_enum_keys: set[tuple[str, Any]] = set()
+        has_dup = False
         for value in enum:
             try:
                 check_scalar_param(name, prop, value, check_enum=False)
             except ValueError as e:
                 problems.append(f"{where} 的 enum 取值无效：{e}")
-        if len({repr(v) for v in enum}) != len(enum):
+            if isinstance(value, bool):
+                ekey: tuple[str, Any] = ("bool", value)
+            elif isinstance(value, int) or (isinstance(value, float) and math.isfinite(value)):
+                ekey = ("num", Decimal(str(value)).normalize())
+            else:
+                ekey = (type(value).__name__, repr(value))
+            if ekey in seen_enum_keys:
+                has_dup = True
+            else:
+                seen_enum_keys.add(ekey)
+        if has_dup:
             problems.append(f"{where} 的 enum 有重复取值")
 
     if "default" in prop and prop["default"] is not None:

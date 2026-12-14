@@ -28,12 +28,20 @@ FORBIDDEN_TEMPLATE_TOKENS: tuple[tuple[str, str], ...] = (
 
 
 def _quoted_placeholders(template: str) -> list[str]:
-    """扫描位于单引号、双引号或反引号字面量内部的占位符参数名。"""
+    """扫描位于单引号、双引号或反引号字面量内部的占位符参数名（正确跳过引号转义）。"""
     found: list[str] = []
     quote: str | None = None
     i = 0
-    while i < len(template):
+    n = len(template)
+    while i < n:
         ch = template[i]
+        if quote is not None:
+            if ch == "\\" and quote in ("'", '"') and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote and i + 1 < n and template[i + 1] == quote:
+                i += 2
+                continue
         if template.startswith("#{", i):
             m = PLACEHOLDER_RE.match(template, i)
             if quote is not None:
@@ -127,7 +135,15 @@ def render_literal(value: Any, ptype: str) -> str:
         return "1" if value else "0"
     if ptype == "string":
         return "'" + str(value).replace("'", "''") + "'"
-    literal = str(value) if ptype == "integer" or isinstance(value, int) else format(Decimal(str(value)), "f")
+    if isinstance(value, bool):
+        raise ValueError(f"数值参数不支持布尔值 {value!r}")
+    if ptype == "integer" or isinstance(value, int):
+        literal = str(value)
+    else:
+        dec = Decimal(str(value))
+        literal = format(dec, "f")
+        if dec == 0 and literal.startswith("-"):
+            literal = literal[1:]
     return f"({literal})" if literal.startswith("-") else literal
 
 
