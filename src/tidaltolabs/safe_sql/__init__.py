@@ -1,9 +1,13 @@
 """tidaltolabs-safe-sql 公开 API 导出入口。"""
 
 from .ast_guard import (
+    HiddenColumnInjectionResult,
+    HiddenColumnSpec,
     QueryStaticResult,
     SpaceTable,
     check_query_static,
+    extract_select_physical_columns,
+    inject_hidden_select_columns,
     parse_single_sql,
     selects_star,
     table_references,
@@ -46,7 +50,7 @@ from .template import (
     validate_template,
 )
 
-__version__ = "1.0.0b6"
+__version__ = "1.0.0b7"
 
 __all__ = [
     "ACCESS_ERROR_CODES",
@@ -56,6 +60,8 @@ __all__ = [
     "FLOAT_ABS_MIN",
     "FORBIDDEN_TEMPLATE_TOKENS",
     "FORBIDDEN_VALUE_TOKENS",
+    "HiddenColumnInjectionResult",
+    "HiddenColumnSpec",
     "INT64_MAX",
     "INT64_MIN",
     "MAX_DESCRIPTION_LENGTH",
@@ -76,6 +82,8 @@ __all__ = [
     "check_scalar_param",
     "check_string_chars",
     "coerce_params",
+    "extract_select_physical_columns",
+    "inject_hidden_select_columns",
     "load_golden_cases",
     "parse_single_sql",
     "pick_example_value",

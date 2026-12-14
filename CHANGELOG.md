@@ -2,7 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
-## [1.0.0-beta.6] - Unreleased
+## [1.0.0-beta.7] - Unreleased
+
+### 新增（AST 投影原语）
+- 新增 `extract_select_physical_columns()`：支持在 `starrocks` / `mysql` / `postgres` / `duckdb` 方言下对单句 `SELECT` 按位置安全提取底层小写物理列名（兼容 `Alias`/`Paren`/`Cast`/`TryCast`/`::type` 解包；遇 `*`、非 `SELECT` 或列数不匹配 fail-safe 回退空串列表）；
+- 新增 `HiddenColumnSpec`、`HiddenColumnInjectionResult` 与 `inject_hidden_select_columns()`：在受限单句 `SELECT` 尾部条件追加隐藏物理列，强制扣除 `blocked_columns` 不突破 `C01` 防线，拦截 CTE/`DISTINCT`/`GROUP BY`/`HAVING`/`QUALIFY`/窗口/`SELECT *`/顶层聚合与自连接/派生表，保留多表 JOIN 驱动表原引号属性，并强制执行二次解析回环 fail-safe 校验。
+
+## [1.0.0-beta.6] - 2026-12-14
 
 ### 破坏性变更与版本收口（RC 预冻结）
 - **移除默认 `"lakehouse"` 目录耦合**：`check_query_static()` 的 `default_catalog` 默认值由 `DEFAULT_CATALOG`（`"lakehouse"`）收口为 `None`，不再向未指定目录的查询隐式注入特定业务湖仓名（保留 `DEFAULT_CATALOG` 常量导出以便调用方显式传入）；
