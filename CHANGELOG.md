@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [1.0.0-beta.7] - Unreleased
+## [1.0.0-beta.7] - 2026-12-14
 
 ### 新增（AST 投影原语）
 - 新增 `extract_select_physical_columns()`：支持在 `starrocks` / `mysql` / `postgres` / `duckdb` 方言下对单句 `SELECT` 按位置安全提取底层小写物理列名（兼容 `Alias`/`Paren`/`Cast`/`TryCast`/`::type` 解包；遇 `*`、非 `SELECT` 或列数不匹配 fail-safe 回退空串列表）；
