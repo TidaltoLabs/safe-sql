@@ -4,7 +4,7 @@
 
 ## 版本定位与安装
 
-稳定基线为 **`0.1.0`**，`v1.0.0-beta.3`（PEP 440 `1.0.0b3`）已并入 `agent-kit` 全仓统一预发布频道：
+稳定基线为 **`0.1.0`**，`v1.0.0-beta.6`（PEP 440 `1.0.0b6`）已并入 `agent-kit` 全仓统一预发布频道：
 
 ```bash
 # 仅需参数 Schema 校验、模板渲染、报错脱敏与黄金契约（零外部运行时依赖）
@@ -46,7 +46,7 @@ assert not validate_template(sql_tpl, schema)
 rendered = render_template(sql_tpl, schema, {"org_name": "二厂"})
 # -> "SELECT dept, cnt FROM dws_org_stats WHERE org_name = '二厂' LIMIT 50"
 
-# 可选 AST 静态检查（需安装 extra `ast`，默认方言 starrocks、默认 catalog=lakehouse）
+# 可选 AST 静态检查（需安装 extra `ast`，默认方言 starrocks、默认 catalog=None）
 res = check_query_static(
     sql_tpl,
     schema,

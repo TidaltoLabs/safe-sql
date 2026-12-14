@@ -43,7 +43,7 @@ from .template import (
     validate_template,
 )
 
-__version__ = "1.0.0b4"
+__version__ = "1.0.0b6"
 
 __all__ = [
     "ACCESS_ERROR_CODES",

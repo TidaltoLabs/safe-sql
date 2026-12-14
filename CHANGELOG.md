@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.0-beta.6] - Unreleased
+
+### 破坏性变更与版本收口（RC 预冻结）
+- **移除默认 `"lakehouse"` 目录耦合**：`check_query_static()` 的 `default_catalog` 默认值由 `DEFAULT_CATALOG`（`"lakehouse"`）收口为 `None`，不再向未指定目录的查询隐式注入特定业务湖仓名（保留 `DEFAULT_CATALOG` 常量导出以便调用方显式传入）；
+- 对齐 `TidaltoLabs/agent-kit` 全生态统一版本号 `1.0.0b6` 并更新 [README.md](README.md)。
+
 ## [1.0.0-beta.4] - 2026-12-13
 
 ### 修复与加固

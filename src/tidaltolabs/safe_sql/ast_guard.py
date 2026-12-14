@@ -202,7 +202,7 @@ def check_query_static(
     tables: Sequence[SpaceTable],
     *,
     dialect: str = "starrocks",
-    default_catalog: str | None = DEFAULT_CATALOG,
+    default_catalog: str | None = None,
 ) -> QueryStaticResult:
     """对参数化固定查询执行端到端静态校验并生成三段反引号全限定 EXPLAIN SQL。
 

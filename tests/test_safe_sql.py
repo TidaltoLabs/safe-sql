@@ -171,6 +171,7 @@ def test_ast_guard_static_checks() -> None:
         "SELECT b.org_id, o.org_name, b.cnt FROM base b JOIN dim_org o ON b.org_id = o.id",
         schema,
         tables,
+        default_catalog="lakehouse",
     )
     assert ok_res.ok
     assert ok_res.datasource_code == "sr-prod"
@@ -178,6 +179,15 @@ def test_ast_guard_static_checks() -> None:
     assert ok_res.explain_sql is not None
     assert "`lakehouse`.`dws`.`dws_health_summary`" in ok_res.explain_sql
     assert "`lakehouse`.`dim`.`dim_org`" in ok_res.explain_sql
+
+    # 默认 default_catalog=None 时使用表自带 catalog 或两段限定，不再暗塞 lakehouse
+    no_cat_tables = [
+        SpaceTable(301, "tbl_plain", "tbl_plain", "dws", None, "sr-prod"),
+    ]
+    plain_res = check_query_static("SELECT id FROM tbl_plain WHERE name = #{org}", schema, no_cat_tables)
+    assert plain_res.ok
+    assert plain_res.explain_sql is not None
+    assert "lakehouse" not in plain_res.explain_sql
 
     # 敏感列与 SELECT * 拦截
     pii_res = check_query_static(
@@ -256,7 +266,7 @@ def test_m01_safe_sql_adversarial_hardening() -> None:
     """验证 M01 安全加固：CTE 作用域遮蔽绕过、ROW/ARRAY(*)、锁子句、NATURAL JOIN、$$ 引号与 IPv6/SQLSTATE 脱敏。"""
     import tidaltolabs.safe_sql as pkg
 
-    assert pkg.__version__ == "1.0.0b4"
+    assert pkg.__version__ == "1.0.0b6"
     schema = {
         "type": "object",
         "additionalProperties": False,
