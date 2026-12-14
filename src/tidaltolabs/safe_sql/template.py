@@ -5,11 +5,12 @@
 
 from __future__ import annotations
 
+import math
 import re
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from .schema import NAME_RE, coerce_params, validate_params_schema
+from .schema import NAME_RE, PARAM_TYPES, coerce_params, validate_params_schema
 
 PLACEHOLDER_RE = re.compile(r"#\{([^{}]*)\}")
 # PostgreSQL 允许任意非空白/非控制符 Unicode 美元引号标签（如 $$、$tag$、$中$）
@@ -130,17 +131,26 @@ def validate_template(sql_template: Any, params_schema: Any) -> list[str]:
 
 
 def render_literal(value: Any, ptype: str) -> str:
-    """将类型化后的标量参数渲染为标准 SQL 字面量（负数外包括号、禁止科学计数法）。"""
+    """将类型化后的标量参数渲染为标准 SQL 字面量（负数外包括号、禁止科学计数法与非有限浮点）。"""
+    if ptype not in PARAM_TYPES:
+        raise ValueError(f"不支持的参数类型 {ptype!r}")
     if ptype == "boolean":
         return "1" if value else "0"
     if ptype == "string":
         return "'" + str(value).replace("'", "''") + "'"
     if isinstance(value, bool):
         raise ValueError(f"数值参数不支持布尔值 {value!r}")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"数值参数必须为有限实数，收到 {value!r}")
     if ptype == "integer" or isinstance(value, int):
         literal = str(value)
     else:
-        dec = Decimal(str(value))
+        try:
+            dec = Decimal(str(value))
+        except InvalidOperation as exc:
+            raise ValueError(f"无法将 {value!r} 渲染为十进制数值") from exc
+        if not dec.is_finite():
+            raise ValueError(f"数值参数必须为有限实数，收到 {value!r}")
         literal = format(dec, "f")
         if dec == 0 and literal.startswith("-"):
             literal = literal[1:]

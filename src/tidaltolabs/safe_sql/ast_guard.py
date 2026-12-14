@@ -123,8 +123,23 @@ def _visible_ctes_for_table(table_node: Any) -> set[str]:
 
 
 def table_references(tree: Any) -> list[Any]:
-    """提取 SQL AST 中的真实表引用（仅排除当前作用域合法可见的 CTE；表函数或无名表 fail-closed 拒收）。"""
+    """提取 SQL AST 中的真实表引用（仅排除当前作用域合法可见的 CTE；表函数、LATERAL 函数或无名表 fail-closed 拒收）。"""
     _, exp = _require_sqlglot()
+    # 拦截 LATERAL / LATERAL VIEW 携带的表值函数（仅放行 LATERAL (SELECT ...) 子查询）
+    for lat in tree.find_all(exp.Lateral):
+        inner = lat.this
+        while isinstance(inner, exp.Paren):
+            inner = inner.this
+        if not isinstance(inner, exp.Subquery):
+            raise ValueError("不支持 LATERAL 表函数或无名表引用，仅允许直接引用资产表或显式子查询")
+    # 拦截 FROM / JOIN 中未包裹为 exp.Table 的裸表函数或未知表源容器（如 ReadCSV/Unnest/JSONTable/Anonymous）
+    for container in (*tree.find_all(exp.From), *tree.find_all(exp.Join)):
+        src = container.this
+        while isinstance(src, exp.Paren):
+            src = src.this
+        if src is not None and not isinstance(src, (exp.Table, exp.Subquery, exp.Lateral)):
+            raise ValueError("不支持表函数或无名表引用（如 FILES(...)），只能直接引用资产表")
+
     refs: list[Any] = []
     for t in tree.find_all(exp.Table):
         if not t.name or not isinstance(t.this, exp.Identifier):

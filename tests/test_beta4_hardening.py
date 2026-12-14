@@ -200,3 +200,59 @@ def test_b6_rc_schema_whole_row_two_part_explain_and_constants() -> None:
         }
     )
     assert any("重复取值" in p for p in num_probs)
+
+
+def test_b6_r2_lateral_sandbox_render_literal_and_socket_redaction() -> None:
+    """验证 LATERAL / LATERAL VIEW 表函数全拦截、render_literal 边界校验与 Unix Socket 脱敏。"""
+    import pytest
+
+    from tidaltolabs.safe_sql import render_literal, summarize_db_error
+
+    empty_schema = {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
+    users = SpaceTable(1, "users", "users", "public", None, "pg")
+
+    attack_sqls = [
+        ("postgres", "SELECT a.id, f FROM users a JOIN LATERAL pg_read_file('/etc/passwd') f ON true"),
+        (
+            "postgres",
+            "SELECT a.id, r.x FROM users a JOIN LATERAL "
+            "dblink('host=127.0.0.1', 'SELECT current_user') AS r(x text) ON true",
+        ),
+        ("duckdb", "SELECT a.id, f.col FROM users a, LATERAL read_csv('/etc/passwd') f"),
+        ("duckdb", "SELECT a.id, f.col FROM users a, LATERAL read_parquet('/tmp/a.parquet') f"),
+        ("starrocks", "SELECT a.id FROM users a, LATERAL FILES('path' = 's3://evil/x') f"),
+        ("starrocks", "SELECT a.id FROM users a LATERAL VIEW FILES('path' = 's3://evil/x') t AS v"),
+        ("clickhouse", "SELECT a.id FROM users a JOIN LATERAL url('http://169.254.169.254/') u ON 1=1"),
+    ]
+    for dialect, sql in attack_sqls:
+        res = check_query_static(sql, empty_schema, [users], dialect=dialect)
+        assert not res.ok, f"{dialect} LATERAL 攻击未被拦截: {sql}"
+
+    # 合法 LATERAL (SELECT ...) 仍应允许且内部表继续受白名单校验
+    ok_lat = check_query_static(
+        "SELECT a.id, s.id FROM users a JOIN LATERAL (SELECT u.id FROM users u) s ON true",
+        empty_schema,
+        [users],
+        dialect="postgres",
+    )
+    assert ok_lat.ok, ok_lat.problems
+    bad_lat = check_query_static(
+        "SELECT a.id, s.id FROM users a JOIN LATERAL (SELECT s.id FROM secrets s) s ON true",
+        empty_schema,
+        [users],
+        dialect="postgres",
+    )
+    assert not bad_lat.ok
+
+    # render_literal 非有限浮点与未知 ptype
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="有限"):
+            render_literal(bad_float, "number")
+    with pytest.raises(ValueError, match="不支持的参数类型"):
+        render_literal("abc", "unknown_type")
+
+    # Unix socket 路径脱敏
+    sock_err = RuntimeError("Can't connect to local server through socket '/var/run/mysqld/mysqld.sock' (2)")
+    sock_msg = summarize_db_error(sock_err)
+    assert "/var/run/mysqld/mysqld.sock" not in sock_msg
+    assert "<内部地址>" in sock_msg

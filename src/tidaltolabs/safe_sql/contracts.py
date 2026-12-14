@@ -20,6 +20,7 @@ _ADDR_RE = re.compile(
     r"|[\w.\-]+@[\w.\-]+"
     r"|(?<![\w:.\-])(?=[A-Za-z0-9\-._]*[A-Za-z.\-])[A-Za-z0-9][\w\-.]*:\d{2,5}\b(?!:\d)"
     r"|(?i:\b(?:server|connect(?:ing|ed)?|host)\s+on\s+)'[^']*'"
+    r"|(?i:\bsocket\s+)'[^']*'"
 )
 CONNECTION_ERROR_CODES: frozenset[int] = frozenset({2002, 2003, 2006, 2013, 2055})
 ACCESS_ERROR_CODES: frozenset[int] = frozenset({1044, 1045, 1142, 1143, 1227})
