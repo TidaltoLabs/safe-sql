@@ -45,12 +45,13 @@ from .template import (
     FORBIDDEN_TEMPLATE_TOKENS,
     MAX_TEMPLATE_LENGTH,
     PLACEHOLDER_RE,
+    find_quoted_placeholders,
     render_literal,
     render_template,
     validate_template,
 )
 
-__version__ = "1.0.0b7"
+__version__ = "1.0.0b8"
 
 __all__ = [
     "ACCESS_ERROR_CODES",
@@ -83,6 +84,7 @@ __all__ = [
     "check_string_chars",
     "coerce_params",
     "extract_select_physical_columns",
+    "find_quoted_placeholders",
     "inject_hidden_select_columns",
     "load_golden_cases",
     "parse_single_sql",

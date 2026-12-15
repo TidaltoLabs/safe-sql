@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.0-beta.8] - 2026-12-15
+
+### 新增（公开 API 清理）
+- 公开模板校验工具函数 `find_quoted_placeholders(template)`（用于词法级检出误放在单/双/反引号内的 `#{param}` 占位符，正确跳过反斜杠与双写引号转义），保持 `__all__` 零下划线私有导出并同步全仓锁步至 `1.0.0b8`。
+
 ## [1.0.0-beta.7] - 2026-12-14
 
 ### 新增（AST 投影原语）

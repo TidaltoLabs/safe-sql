@@ -28,8 +28,8 @@ FORBIDDEN_TEMPLATE_TOKENS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _quoted_placeholders(template: str) -> list[str]:
-    """扫描位于单引号、双引号或反引号字面量内部的占位符参数名（正确跳过引号转义）。"""
+def find_quoted_placeholders(template: str) -> list[str]:
+    """扫描位于单引号、双引号或反引号字面量内部的占位符参数名（正确跳过反斜杠及双写引号转义）。"""
     found: list[str] = []
     quote: str | None = None
     i = 0
@@ -57,6 +57,10 @@ def _quoted_placeholders(template: str) -> list[str]:
             quote = None
         i += 1
     return found
+
+
+# 内部私有别名（不放入 __all__，严守 A04 零下划线导出规范）
+_quoted_placeholders = find_quoted_placeholders
 
 
 def _has_unquoted_dollar_quote(text: str) -> bool:
@@ -109,7 +113,7 @@ def validate_template(sql_template: Any, params_schema: Any) -> list[str]:
             problems.append(f"占位符 #{{{raw}}} 的参数名不合法")
         else:
             names.append(raw)
-    for raw in _quoted_placeholders(sql_template):
+    for raw in find_quoted_placeholders(sql_template):
         problems.append(f"占位符 #{{{raw}}} 不能放在引号里：字符串参数会自动加引号，请直接写 #{{{raw}}}")
 
     rest = PLACEHOLDER_RE.sub(" ", sql_template)
