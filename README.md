@@ -1,22 +1,35 @@
 # tidaltolabs-safe-sql
 
-轻量、零强依赖的参数化 SQL 固定查询安全渲染与静态校验工具包（PEP 420 原生命名空间包 `tidaltolabs.safe_sql`），适用于 MCP 数据空间、AI 固定查询工具及多语言后端之间的参数化 SQL 安全契约统一。
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-## 版本定位与安装
+`TidaltoLabs/agent-kit` 的 **L0 纯静态 SQL 安全校验、参数 Schema 强转与 AST 防护库**（PEP 420 原生命名空间包 `tidaltolabs.safe_sql`，当前基准版本 `1.0.0b8`）。
 
-稳定基线为 **`0.1.0`**，`v1.0.0-beta.6`（PEP 440 `1.0.0b6`）已并入 `agent-kit` 全仓统一预发布频道：
+专注在**“零数据库真实连接”**的前提下拦截 AI 生成 SQL 或固定参数化模板中的越权表访问、敏感列泄露、引号拼接注入、`SELECT *`、多语句堆叠与异常堆栈脱敏。
+
+> **重要破坏性说明（自 `1.0.0b7` 起）**：已移除硬编码 `DEFAULT_CATALOG` 与 `"lakehouse"` 默认 catalog 回退，`check_query_static(..., default_catalog=None)` 必须由业务宿主显式注入。
+
+## 三道静态防护防线
+
+```mermaid
+flowchart LR
+    Input["SQL 模板 + params_schema + 运行时参数"] --> S1["1. 参数 Schema 与占位符校验 (validate_params_schema / validate_template)"]
+    S1 --> S2["2. 例值安全渲染 (build_example_values -> render_template)"]
+    S2 --> S3["3. sqlglot AST 静态沙箱 (check_query_static)"]
+    S3 --> Out["QueryStaticResult: ok / problems / example_sql / explain_sql / asset_ids"]
+    Out --> Opt["4. 可选大表导出前隐式物理列提取与注入 (extract_select_physical_columns / inject_hidden_select_columns)"]
+```
+
+## 安装
 
 ```bash
-# 仅需参数 Schema 校验、模板渲染、报错脱敏与黄金契约（零外部运行时依赖）
-pip install tidaltolabs-safe-sql
-# 或使用 uv
-uv add tidaltolabs-safe-sql
+# uv（推荐，含 sqlglot AST 静态分析扩展，生产必装 [ast]）
+uv add --prerelease=allow "tidaltolabs-safe-sql[ast]==1.0.0b8"
 
-# 如需基于 sqlglot 的 SQL AST 静态表/列校验与三段全限定改写
-pip install "tidaltolabs-safe-sql[ast]"
-# 或使用 uv
-uv add "tidaltolabs-safe-sql[ast]"
+# pip
+pip install "tidaltolabs-safe-sql[ast]==1.0.0b8"
 ```
+
+仅使用 Schema 与模板渲染时可安装基础包（无第三方依赖）；调用 AST 模块函数需安装 `[ast]`（`sqlglot>=25.0`）。要求 Python `>=3.11`。
 
 ## 快速上手
 
@@ -24,67 +37,88 @@ uv add "tidaltolabs-safe-sql[ast]"
 from tidaltolabs.safe_sql import (
     SpaceTable,
     check_query_static,
+    coerce_params,
+    inject_hidden_select_columns,
+    HiddenColumnSpec,
     render_template,
-    validate_params_schema,
-    validate_template,
 )
 
-schema = {
+# 1. 定义授权工作空间内的物理表与敏感列清单
+tables = [
+    SpaceTable(
+        asset_id=101,
+        asset_code="sales_dwd",
+        table_name="dwd_sales_order",
+        schema="mart",
+        catalog="analytics",
+        datasource_code="starrocks_prod",
+        blocked_columns=frozenset({"customer_phone", "id_card"}),
+    )
+]
+
+params_schema = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["org_name"],
+    "required": ["start_date"],
     "properties": {
-        "org_name": {"type": "string", "description": "组织名称", "example": "一厂"},
-        "limit": {"type": "integer", "description": "返回条数", "default": 50, "minimum": 1, "maximum": 500},
+        "start_date": {
+            "type": "string",
+            "format": "date",
+            "description": "起始日期",
+            "example": "2026-01-01",
+        },
+        "min_amount": {
+            "type": "number",
+            "description": "最小订单金额",
+            "default": 0,
+            "example": 100.5,
+        },
     },
 }
-sql_tpl = "SELECT dept, cnt FROM dws_org_stats WHERE org_name = #{org_name} LIMIT #{limit}"
 
-assert not validate_params_schema(schema)
-assert not validate_template(sql_tpl, schema)
+sql_tpl = """
+SELECT order_id, org_code, amount
+FROM analytics.mart.dwd_sales_order
+WHERE dt >= #{start_date} AND amount >= #{min_amount}
+"""
 
-rendered = render_template(sql_tpl, schema, {"org_name": "二厂"})
-# -> "SELECT dept, cnt FROM dws_org_stats WHERE org_name = '二厂' LIMIT 50"
-
-# 可选 AST 静态检查（需安装 extra `ast`，默认方言 starrocks、默认 catalog=None）
+# 2. 三道防线全量静态校验（显式传递宿主 default_catalog）
 res = check_query_static(
     sql_tpl,
-    schema,
-    tables=[
-        SpaceTable(
-            asset_id=1,
-            asset_code="dws_org_stats",
-            table_name="dws_org_stats",
-            schema="dws",
-            catalog="lakehouse",
-            datasource_code="sr-prod",
-            blocked_columns=frozenset({"id_card"}),
-        )
-    ],
+    params_schema,
+    tables,
+    dialect="starrocks",
+    default_catalog="analytics",
 )
-assert res.ok
+assert res.ok, res.problems
+
+# 3. 运行时强转入参并渲染可安全执行的 SQL
+clean_params = coerce_params(params_schema, {"start_date": "2026-12-01", "min_amount": 500})
+exec_sql = render_template(sql_tpl, params_schema, clean_params)
+
+# 4. 需要时无感注入脱敏或分片所需的隐藏物理列（如 org_id）
+inj = inject_hidden_select_columns(
+    exec_sql,
+    available_columns={"order_id", "org_code", "amount", "org_id"},
+    specs=[HiddenColumnSpec(alias="_hidden_org_id", candidate_columns=("org_id",))],
+)
 ```
 
-## 核心能力与公开 API
+## 文档导航
 
-- **受限 JSON Schema 校验（`schema.py`）**：`validate_params_schema`、`coerce_params`、`check_scalar_param`、`check_string_chars`、`build_example_values`、`pick_example_value`。强制 `additionalProperties=false`、`default` 约束、`int64` 边界及 `boolean`/`float` 严格区分。
-- **确定性 SQL 模板校验与字面量渲染（`template.py`）**：`validate_template`、`render_template`、`render_literal`、`PLACEHOLDER_RE`、`FORBIDDEN_TEMPLATE_TOKENS`。禁止引号内占位符、禁止 `#{name?}`、屏蔽 `#`/`;`/`--`/`/*`/`\`/`NUL`、负数加括号 `(-5)`、小数禁止科学计数法、字符串单引号加倍并严防二次占位符注入。
-- **跨语言黄金契约与报错脱敏（`contracts.py` + `golden_cases.json`）**：`load_golden_cases`、`summarize_db_error`、`CONNECTION_ERROR_CODES`、`ACCESS_ERROR_CODES`。内置 26 条可跨语言（Python / Kotlin / TypeScript）复用的渲染与安全拒绝用例。
-- **`sqlglot` AST 静态沙箱（`ast_guard.py`，可选 `[ast]`）**：`check_query_static`、`QueryStaticResult`、`SpaceTable`、`parse_single_sql`、`table_references`、`used_columns`、`selects_star`、`DEFAULT_CATALOG`（`"lakehouse"`，默认方言 `dialect="starrocks"`）。验证单条只读 `SELECT / WITH`、排除匿名 CTE 同名表与表函数、拦截敏感列与 `SELECT *`，并自动改写三段反引号全限定名生成 `EXPLAIN` 语句。
+| 文档 | 内容摘要 | 适用读者 |
+|---|---|---|
+| [完整 API 与常量参考](docs/api-reference.md) | 全部 43 个导出符号签名、19 个安全常量精确阈值、`HiddenColumnSpec` 与异常汇总 | SQL 沙箱与导出链路开发者 |
+| [业务集成指南](docs/integration.md) | `default_catalog` 注入、CTE 作用域验证、引号占位符踩坑与导出隐式列注入最佳实践 | 数仓 / BI Agent 业务宿主 |
 
-## 与 `agent-kit` 生态接缝契约
-
-- 属于 `TidaltoLabs/agent-kit` **L0 零业务依赖底座**，本身不依赖 `agent-protocol`、`agent-llm` 或 `agent-core`。
-- 业务宿主或插件（如数据库固定查询工具、MCP Data Space Server）将其挂载为参数验证、SQL 安全渲染与只读静态审计器，避免业务方重造 SQL 注入/CTE 逃逸防护逻辑。
-
-## 开发与验证
+## 本地验证
 
 ```bash
-uv run --extra dev ruff check .
-uv run --extra dev mypy src tests
-uv run --extra dev pytest --cov=tidaltolabs.safe_sql --cov-fail-under=85 -q
+uv run --extra dev --extra ast ruff check .
+uv run --extra dev --extra ast mypy src tests
+uv run --extra dev --extra ast pytest --cov=tidaltolabs.safe_sql --cov-fail-under=85 -q
 ```
 
 ## 开源协议
 
-基于 Apache License 2.0 发布，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+[Apache-2.0](LICENSE)
