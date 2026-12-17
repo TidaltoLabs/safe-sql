@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.0-beta.10] - 2026-12-17
+
+### 新增（导出 SQL 词法 `LIMIT` 治理）
+- 新增 `limit_strip` 模块并公开导出 `TopLevelLimitScan`、`ExportLimitResult`、`strip_trailing_sql_comments()`、`scan_top_level_order_and_limit()` 与 `strip_or_preserve_export_limit()`；
+- 支持安全跳过引号/注释/美元符/括号子查询扫描顶层 `ORDER BY`、`LIMIT`、`OFFSET` 与 `LIMIT a, b`，精确区分通用采样分页与“前 N 名/Top-N”业务意图并同步剥离或改写；
+- 依全生态锁步统一升版至 `1.0.0b10`（`v1.0.0-beta.10`）。
+
 ## [1.0.0-beta.9] - 2026-12-17
 
 ### 版本同步

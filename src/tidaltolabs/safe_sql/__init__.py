@@ -19,6 +19,13 @@ from .contracts import (
     load_golden_cases,
     summarize_db_error,
 )
+from .limit_strip import (
+    ExportLimitResult,
+    TopLevelLimitScan,
+    scan_top_level_order_and_limit,
+    strip_or_preserve_export_limit,
+    strip_trailing_sql_comments,
+)
 from .schema import (
     DEFAULT_MAX_LENGTH,
     FLOAT_ABS_MAX,
@@ -51,12 +58,13 @@ from .template import (
     validate_template,
 )
 
-__version__ = "1.0.0b9"
+__version__ = "1.0.0b10"
 
 __all__ = [
     "ACCESS_ERROR_CODES",
     "CONNECTION_ERROR_CODES",
     "DEFAULT_MAX_LENGTH",
+    "ExportLimitResult",
     "FLOAT_ABS_MAX",
     "FLOAT_ABS_MIN",
     "FORBIDDEN_TEMPLATE_TOKENS",
@@ -77,6 +85,7 @@ __all__ = [
     "QueryStaticResult",
     "SpaceTable",
     "TOP_KEYS",
+    "TopLevelLimitScan",
     "__version__",
     "build_example_values",
     "check_query_static",
@@ -91,7 +100,10 @@ __all__ = [
     "pick_example_value",
     "render_literal",
     "render_template",
+    "scan_top_level_order_and_limit",
     "selects_star",
+    "strip_or_preserve_export_limit",
+    "strip_trailing_sql_comments",
     "summarize_db_error",
     "table_references",
     "used_columns",
