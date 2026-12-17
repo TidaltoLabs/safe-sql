@@ -681,7 +681,7 @@ wheels = [
 
 [[package]]
 name = "tidaltolabs-safe-sql"
-version = "1.0.0b11"
+version = "1.0.0b12"
 source = { editable = "." }
 
 [package.optional-dependencies]

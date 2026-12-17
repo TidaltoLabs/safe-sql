@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.0-beta.12] - 2026-12-18
+
+### 版本同步
+- 依 `TidaltoLabs/agent-kit` 全生态锁步统一升版至 `1.0.0b12`（`v1.0.0-beta.12`）。
+
 ## [1.0.0-beta.11] - 2026-12-17
 
 ### 版本同步
