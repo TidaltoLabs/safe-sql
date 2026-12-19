@@ -266,7 +266,7 @@ def test_m01_safe_sql_adversarial_hardening() -> None:
     """验证 M01 安全加固：CTE 作用域遮蔽绕过、ROW/ARRAY(*)、锁子句、NATURAL JOIN、$$ 引号与 IPv6/SQLSTATE 脱敏。"""
     import tidaltolabs.safe_sql as pkg
 
-    assert pkg.__version__ == "1.0.0rc3"
+    assert pkg.__version__ == "1.0.0"
     schema = {
         "type": "object",
         "additionalProperties": False,
@@ -425,7 +425,7 @@ def test_find_quoted_placeholders_and_clean_exports() -> None:
     """验证 find_quoted_placeholders 公开导出与词法转义兼容，且 __all__ 无下划线私有符号。"""
     import tidaltolabs.safe_sql as pkg
 
-    assert pkg.__version__ == "1.0.0rc3"
+    assert pkg.__version__ == "1.0.0"
     assert all(not name.startswith("_") or name == "__version__" for name in pkg.__all__)
     assert "find_quoted_placeholders" in pkg.__all__
 

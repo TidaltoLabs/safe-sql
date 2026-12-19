@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.0] - 2026-12-19
+
+- **正式版 GA 发布**：基于 `v1.0.0-rc.3` 稳定基线正式升版至 `1.0.0`（PyPI `1.0.0`），全 8 仓锁步对齐。
+
 ## [1.0.0-rc.3] - 2026-12-19
 
 - 全 8 仓锁步对齐 `v1.0.0-rc.3`（PyPI `1.0.0rc3`）。
