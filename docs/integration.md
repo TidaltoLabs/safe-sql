@@ -6,7 +6,7 @@
 
 ## 1. 宿主显式注入 `default_catalog` 规范
 
-自 `1.0.0b7` 起，`safe-sql` **不再内置任何 `"lakehouse"` 默认 catalog**：
+自 `1.0.0` 正式契约起，`safe-sql` **不再内置任何 `"lakehouse"` 默认 catalog**：
 - `check_query_static(..., default_catalog=None)` 默认不假定三段式表名的默认 catalog。
 - 业务宿主应在自己的服务层显式声明配置或常量：
 

@@ -2,11 +2,11 @@
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-`TidaltoLabs/agent-kit` 的 **L0 纯静态 SQL 安全校验、参数 Schema 强转与 AST 防护库**（PEP 420 原生命名空间包 `tidaltolabs.safe_sql`，当前基准版本 `1.0.0b8`）。
+`TidaltoLabs/agent-kit` 的 **L0 纯静态 SQL 安全校验、参数 Schema 强转与 AST 防护库**（PEP 420 原生命名空间包 `tidaltolabs.safe_sql`，当前基准版本 `1.0.0`）。
 
 专注在**“零数据库真实连接”**的前提下拦截 AI 生成 SQL 或固定参数化模板中的越权表访问、敏感列泄露、引号拼接注入、`SELECT *`、多语句堆叠与异常堆栈脱敏。
 
-> **重要破坏性说明（自 `1.0.0b7` 起）**：已移除硬编码 `DEFAULT_CATALOG` 与 `"lakehouse"` 默认 catalog 回退，`check_query_static(..., default_catalog=None)` 必须由业务宿主显式注入。
+> **重要破坏性说明（自 `1.0.0` 正式契约起）**：已移除硬编码 `DEFAULT_CATALOG` 与 `"lakehouse"` 默认 catalog 回退，`check_query_static(..., default_catalog=None)` 必须由业务宿主显式注入。
 
 ## 三道静态防护防线
 
@@ -23,10 +23,10 @@ flowchart LR
 
 ```bash
 # uv（推荐，含 sqlglot AST 静态分析扩展，生产必装 [ast]）
-uv add --prerelease=allow "tidaltolabs-safe-sql[ast]==1.0.0b8"
+uv add "tidaltolabs-safe-sql[ast]==1.0.0"
 
 # pip
-pip install "tidaltolabs-safe-sql[ast]==1.0.0b8"
+pip install "tidaltolabs-safe-sql[ast]==1.0.0"
 ```
 
 仅使用 Schema 与模板渲染时可安装基础包（无第三方依赖）；调用 AST 模块函数需安装 `[ast]`（`sqlglot>=25.0`）。要求 Python `>=3.11`。
