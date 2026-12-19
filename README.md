@@ -29,7 +29,7 @@ uv add "tidaltolabs-safe-sql[ast]==1.0.0"
 pip install "tidaltolabs-safe-sql[ast]==1.0.0"
 ```
 
-仅使用 Schema 与模板渲染时可安装基础包（无第三方依赖）；调用 AST 模块函数需安装 `[ast]`（`sqlglot>=25.0`）。要求 Python `>=3.11`。
+仅使用 Schema 与模板渲染时可安装基础包（无第三方依赖）；调用 AST 模块函数需安装 `[ast]`（`sqlglot>=25.0`）。要求 Python `>=3.10`。
 
 ## 快速上手
 
