@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.0-rc.2] - 2026-12-19
+
+- 锁步升版至 `1.0.0-rc.2`（PyPI `1.0.0rc2`），对齐全 8 仓 RC2 基线。
+
 ## [1.0.0-rc.1] - 2026-12-18
 
 - 依 `TidaltoLabs/agent-kit` 全生态锁步冻结公开 API 并升级至 `1.0.0rc1`（`v1.0.0-rc.1`）。
