@@ -8,7 +8,7 @@ import pytest
 
 from tidaltolabs.safe_sql import (
     INT64_MAX,
-    SpaceTable,
+    AllowedTableSpec,
     build_example_values,
     check_query_static,
     coerce_params,
@@ -25,40 +25,28 @@ from tidaltolabs.safe_sql import (
 )
 
 
-def _sample_tables() -> list[SpaceTable]:
+def _sample_tables() -> list[AllowedTableSpec]:
     return [
-        SpaceTable(
-            asset_id=101,
-            asset_code="dws_health_summary",
-            table_name="dws_health_summary",
+        AllowedTableSpec(
             schema="dws",
+            table="dws_health_summary",
             catalog="lakehouse",
-            datasource_code="sr-prod",
             blocked_columns=frozenset({"id_card", "phone"}),
         ),
-        SpaceTable(
-            asset_id=102,
-            asset_code="dim_org",
-            table_name="dim_org",
+        AllowedTableSpec(
             schema="dim",
+            table="dim_org",
             catalog="lakehouse",
-            datasource_code="sr-prod",
         ),
-        SpaceTable(
-            asset_id=103,
-            asset_code="ods_dup",
-            table_name="dup_tbl",
+        AllowedTableSpec(
             schema="ods_a",
+            table="dup_tbl",
             catalog="lakehouse",
-            datasource_code="sr-prod",
         ),
-        SpaceTable(
-            asset_id=104,
-            asset_code="dwd_dup",
-            table_name="dup_tbl",
+        AllowedTableSpec(
             schema="dwd_b",
+            table="dup_tbl",
             catalog="lakehouse",
-            datasource_code="sr-other",
         ),
     ]
 
@@ -109,6 +97,8 @@ def test_schema_validation_edge_cases() -> None:
     assert "default 不能为 null" in joined
     assert "opt_no_def" in joined
     assert "必须提供合法 default 默认值" in joined
+    assert "供大模型阅读" not in joined
+    assert "否则无法试运行" not in joined
 
     assert pick_example_value({"type": "number", "minimum": 2.5}) == 2.5
     assert pick_example_value({"type": "string"}) is None
@@ -156,7 +146,7 @@ def test_template_validation_errors() -> None:
 
 
 def test_ast_guard_static_checks() -> None:
-    """覆盖静态校验成功重写、CTE 放行、表函数拒收、敏感列拦截、跨源与多库歧义。"""
+    """覆盖静态校验成功重写、CTE 放行、表函数拒收、禁用列拦截、多库歧义与缺失 schema。"""
     schema = {
         "type": "object",
         "additionalProperties": False,
@@ -174,70 +164,85 @@ def test_ast_guard_static_checks() -> None:
         default_catalog="lakehouse",
     )
     assert ok_res.ok
-    assert ok_res.datasource_code == "sr-prod"
-    assert ok_res.asset_ids == [101, 102]
+    assert ok_res.issues == []
+    assert ok_res.error_codes == []
+    assert [t.qualified_name for t in ok_res.referenced_tables] == [
+        "lakehouse.dim.dim_org",
+        "lakehouse.dws.dws_health_summary",
+    ]
     assert ok_res.explain_sql is not None
     assert "`lakehouse`.`dws`.`dws_health_summary`" in ok_res.explain_sql
     assert "`lakehouse`.`dim`.`dim_org`" in ok_res.explain_sql
 
     # 默认 default_catalog=None 时使用表自带 catalog 或两段限定，不再暗塞 lakehouse
-    no_cat_tables = [
-        SpaceTable(301, "tbl_plain", "tbl_plain", "dws", None, "sr-prod"),
-    ]
+    no_cat_tables = [AllowedTableSpec(schema="dws", table="tbl_plain")]
     plain_res = check_query_static("SELECT id FROM tbl_plain WHERE name = #{org}", schema, no_cat_tables)
     assert plain_res.ok
     assert plain_res.explain_sql is not None
     assert "lakehouse" not in plain_res.explain_sql
 
-    # 敏感列与 SELECT * 拦截
+    # 禁用列与 SELECT * 拦截
     pii_res = check_query_static(
         "SELECT id_card FROM dws_health_summary WHERE org_name = #{org}",
         schema,
         tables,
     )
-    assert not pii_res.ok and "identifier / pii / secret" in pii_res.problems[0]
+    assert not pii_res.ok
+    assert pii_res.error_codes == ["BLOCKED_COLUMN"]
+    assert "被禁用的列" in pii_res.problems[0]
 
     star_res = check_query_static(
         "SELECT * FROM dws_health_summary WHERE org_name = #{org}",
         schema,
         tables,
     )
-    assert not star_res.ok and "SELECT *" in star_res.problems[0]
+    assert not star_res.ok
+    assert star_res.error_codes == ["STAR_PROJECTION_FORBIDDEN"]
 
-    # 表函数与嵌套 WITH 拦截
+    # 已知高危表函数拦截（FORBIDDEN_FUNCTION）与未知表函数 fail-closed（UNSUPPORTED_TABLE_REFERENCE）
     fn_res = check_query_static(
         "SELECT id FROM FILES('path' = 'a') WHERE x = #{org}",
         schema,
         tables,
     )
-    assert not fn_res.ok and "不支持表函数" in fn_res.problems[0]
+    assert not fn_res.ok
+    assert fn_res.error_codes == ["FORBIDDEN_FUNCTION"]
+
+    unknown_fn_res = check_query_static(
+        "SELECT id FROM MY_CUSTOM_TVF('a') WHERE x = #{org}",
+        schema,
+        tables,
+    )
+    assert not unknown_fn_res.ok
+    assert unknown_fn_res.error_codes == ["UNSUPPORTED_TABLE_REFERENCE"]
 
     sub_with = check_query_static(
         "SELECT * FROM (WITH inner_t AS (SELECT 1) SELECT * FROM dim_org WHERE name = #{org}) sub",
         schema,
         tables,
     )
-    assert not sub_with.ok and "最外层" in sub_with.problems[0]
+    assert not sub_with.ok
+    assert sub_with.error_codes == ["NESTED_WITH_FORBIDDEN"]
 
     # 非 SELECT 语句与 DML
     dml_res = check_query_static("DELETE FROM dim_org WHERE name = #{org}", schema, tables)
-    assert not dml_res.ok and "只能是查询" in dml_res.problems[0]
+    assert not dml_res.ok
+    assert dml_res.error_codes == ["NON_QUERY_STATEMENT"]
 
-    # 多库同名歧义与跨数据源阻断
+    # 多库同名歧义阻断
     amb_res = check_query_static("SELECT id FROM dup_tbl WHERE name = #{org}", schema, tables)
-    assert not amb_res.ok and "有歧义" in amb_res.problems[0]
+    assert not amb_res.ok
+    assert amb_res.error_codes == ["AMBIGUOUS_TABLE_REFERENCE"]
 
-    cross_ds = check_query_static(
-        "SELECT a.id FROM dim_org a JOIN dwd_b.dup_tbl b ON a.id = b.id WHERE a.name = #{org}",
-        schema,
-        tables,
-    )
-    assert not cross_ds.ok and "同一个数据源" in cross_ds.problems[0]
+    # 缺失 schema（带 catalog 或 require_schema=True）与空允许表清单
+    empty_res = check_query_static("SELECT id FROM dim_org WHERE name = #{org}", schema, [])
+    assert not empty_res.ok
+    assert empty_res.error_codes == ["EMPTY_ALLOWLIST"]
 
-    # 缺失 schema 与无表空间
-    assert not check_query_static("SELECT id FROM dim_org WHERE name = #{org}", schema, []).ok
-    no_schema = [SpaceTable(1, "x", "x_tbl", None, "lakehouse", "sr-prod")]
-    assert not check_query_static("SELECT id FROM x_tbl WHERE name = #{org}", schema, no_schema).ok
+    no_schema = [AllowedTableSpec(schema=None, table="x_tbl", catalog="lakehouse")]
+    miss_res = check_query_static("SELECT id FROM x_tbl WHERE name = #{org}", schema, no_schema)
+    assert not miss_res.ok
+    assert miss_res.error_codes == ["MISSING_TABLE_SCHEMA"]
 
     # AST 辅助函数
     tree = parse_single_sql("SELECT a.col1 FROM t1 a JOIN t2 b USING (join_key)")
@@ -281,15 +286,17 @@ def test_m01_safe_sql_adversarial_hardening() -> None:
         schema,
         tables,
     )
-    assert not shadow_res.ok and "不在本空间内的表" in shadow_res.problems[0]
+    assert not shadow_res.ok
+    assert shadow_res.error_codes == ["TABLE_NOT_ALLOWED"]
 
-    # 锚点分支非法自引用同样拒收，合法 WITH RECURSIVE（锚点查空间表，递归右支自引用）放行
+    # 锚点分支非法自引用同样拒收，合法 WITH RECURSIVE（锚点查允许表，递归右支自引用）放行
     bad_rec = check_query_static(
         "WITH RECURSIVE r AS (SELECT id FROM r UNION ALL SELECT id FROM dim_org WHERE name = #{org}) SELECT id FROM r",
         schema,
         tables,
     )
-    assert not bad_rec.ok and "不在本空间内的表" in bad_rec.problems[0]
+    assert not bad_rec.ok
+    assert bad_rec.error_codes == ["TABLE_NOT_ALLOWED"]
 
     ok_rec = check_query_static(
         "WITH RECURSIVE r AS (SELECT id FROM dim_org WHERE name = #{org} "
@@ -301,26 +308,31 @@ def test_m01_safe_sql_adversarial_hardening() -> None:
 
     # 2. blocked_columns 大写自动归一化 + 非 SELECT 位置的 Star（ROW(*)/ARRAY(*)）+ NATURAL JOIN + FOR UPDATE
     upper_blocked = [
-        SpaceTable(201, "sec_tbl", "sec_tbl", "dws", "lakehouse", "sr-prod", frozenset({"ID_CARD"}))
+        AllowedTableSpec(
+            schema="dws",
+            table="sec_tbl",
+            catalog="lakehouse",
+            blocked_columns=frozenset({"ID_CARD"}),
+        )
     ]
-    assert not check_query_static(
+    assert check_query_static(
         "SELECT id_card FROM sec_tbl WHERE org = #{org}", schema, upper_blocked
-    ).ok
+    ).error_codes == ["BLOCKED_COLUMN"]
     assert selects_star(parse_single_sql("SELECT ROW(*) FROM t")) is True
     assert selects_star(parse_single_sql("SELECT ARRAY(*) FROM t")) is True
-    assert not check_query_static(
+    assert check_query_static(
         "SELECT ROW(*) FROM sec_tbl WHERE org = #{org}", schema, upper_blocked
-    ).ok
+    ).error_codes == ["STAR_PROJECTION_FORBIDDEN"]
 
     nat_res = check_query_static(
         "SELECT d.org_id FROM dws_health_summary d NATURAL JOIN dim_org WHERE d.org_name = #{org}",
         schema,
         tables,
     )
-    assert not nat_res.ok and "NATURAL JOIN" in nat_res.problems[0]
+    assert nat_res.error_codes == ["NATURAL_JOIN_FORBIDDEN"]
 
     lock_res = check_query_static("SELECT id FROM dim_org WHERE name = #{org} FOR UPDATE", schema, tables)
-    assert not lock_res.ok and "写操作" in lock_res.problems[0]
+    assert lock_res.error_codes == ["FORBIDDEN_SQL_CLAUSE"]
 
     # 3. 带 schema 限定列名重写时不注入同表名别名冲突，也不破坏 dws.dws_health_summary.org_id
     qual_res = check_query_static(
@@ -378,14 +390,14 @@ def test_m01_safe_sql_adversarial_hardening() -> None:
         upper_blocked,
         dialect="postgres",
     )
-    assert not pg_whole_row.ok and "整行引用" in pg_whole_row.problems[0]
+    assert pg_whole_row.error_codes == ["WHOLE_ROW_REFERENCE_FORBIDDEN"]
     pg_tbl_row = check_query_static(
         "SELECT to_jsonb(sec_tbl) FROM sec_tbl WHERE org = #{org}",
         schema,
         upper_blocked,
         dialect="postgres",
     )
-    assert not pg_tbl_row.ok and "整行引用" in pg_tbl_row.problems[0]
+    assert pg_tbl_row.error_codes == ["WHOLE_ROW_REFERENCE_FORBIDDEN"]
 
     for ipv6_raw in (
         "::1",
@@ -422,12 +434,22 @@ def test_m01_safe_sql_adversarial_hardening() -> None:
 
 
 def test_find_quoted_placeholders_and_clean_exports() -> None:
-    """验证 find_quoted_placeholders 公开导出与词法转义兼容，且 __all__ 无下划线私有符号。"""
+    """验证 find_quoted_placeholders 公开导出与词法转义兼容，且 __all__ 恰好 51 个符号且无下划线私有符号。"""
     import tidaltolabs.safe_sql as pkg
 
     assert pkg.__version__ == "1.0.0"
+    assert len(pkg.__all__) == 51
     assert all(not name.startswith("_") or name == "__version__" for name in pkg.__all__)
     assert "find_quoted_placeholders" in pkg.__all__
+    assert "AllowedTableSpec" in pkg.__all__
+    assert "StaticCheckIssue" in pkg.__all__
+    assert "FORBIDDEN_FUNCTIONS" in pkg.__all__
+    assert "FORBIDDEN_FUNCTION_PREFIXES" in pkg.__all__
+    assert "forbidden_function_calls" in pkg.__all__
+    assert "strip_top_level_limit" in pkg.__all__
+    assert not hasattr(pkg, "SpaceTable")
+    assert not hasattr(pkg, "ExportLimitResult")
+    assert not hasattr(pkg, "strip_or_preserve_export_limit")
 
     sql = (
         "SELECT * FROM t WHERE a = '#{in_single}' "

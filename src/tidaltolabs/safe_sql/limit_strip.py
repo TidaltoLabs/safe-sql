@@ -1,24 +1,43 @@
-"""SQL 顶层 LIMIT / ORDER BY 词法扫描与导出限流安全剥离工具（零可选 AST 依赖）。"""
+"""SQL 顶层 LIMIT / FETCH / ORDER BY 方言感知词法扫描与安全剥离工具（零可选 AST 依赖）。"""
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Literal
 
 _TAIL_LIMIT_RE = re.compile(
-    r"^(?:(?P<off>\d+)\s*,\s*(?P<cnt1>\d+)|(?P<cnt2>\d+|ALL)(?:\s+OFFSET\s+(?P<off2>\d+))?)\s*(?P<semi>;)?\s*$",
+    r"^(?:(?P<off>\d+)\s*,\s*(?P<cnt1>\d+)"
+    r"|(?P<cnt2>\d+|ALL)(?:\s+OFFSET\s+(?P<off2>\d+)(?:\s+ROWS?)?)?)\s*(?P<semi>;)?\s*$",
     re.IGNORECASE,
 )
-_PRE_OFFSET_RE = re.compile(r"^\s*(?P<off>\d+)\s*$", re.IGNORECASE)
-_DEFAULT_TOP_N_INTENT_RE = re.compile(
-    r"(前\s*\d+|top\s*\d+|排名|排行|榜首|最多|最高|最大|最少|最低|最小|前几|最前|最后)",
+_PRE_OFFSET_RE = re.compile(r"^\s*(?P<off>\d+)(?:\s+ROWS?)?\s*$", re.IGNORECASE)
+_TAIL_FETCH_RE = re.compile(
+    r"^(?:FIRST|NEXT)(?:\s+(?:\(\s*(?P<cnt_p>\d+)\s*\)|(?P<cnt>\d+)))?"
+    r"\s+ROWS?\s+(?:ONLY|WITH\s+TIES)\s*(?P<semi>;)?\s*$",
     re.IGNORECASE,
 )
+
+# 仅在 MySQL / StarRocks / Doris 家族默认开启单引号反斜杠转义与 `#` 行注释
+_BACKSLASH_ESCAPE_DIALECTS: frozenset[str] = frozenset({"mysql", "starrocks", "doris"})
+_HASH_COMMENT_DIALECTS: frozenset[str] = frozenset({"mysql", "starrocks", "doris"})
+# 支持 PG 风格独立 `E'...'` / `e'...'` 转义字符串字面量的方言
+_PG_ESCAPE_STRING_DIALECTS: frozenset[str] = frozenset({"postgres", "postgresql", "ansi", "duckdb"})
+# 使用反引号作为标识符引号的方言（PG / ANSI 不将反引号视为引号）
+_BACKTICK_QUOTE_DIALECTS: frozenset[str] = frozenset(
+    {"mysql", "starrocks", "doris", "bigquery", "spark", "hive", "databricks", "sqlite", "duckdb"}
+)
+# 支持美元引号定界符 `$$...$$` / `$tag$...$tag$` 的方言（MySQL 等不启用）
+_DOLLAR_QUOTE_DIALECTS: frozenset[str] = frozenset(
+    {"postgres", "postgresql", "duckdb", "snowflake", "ansi"}
+)
+# 支持嵌套 `/* /* ... */ ... */` 块注释的方言
+_NESTED_BLOCK_COMMENT_DIALECTS: frozenset[str] = frozenset({"postgres", "postgresql", "duckdb"})
 
 
 @dataclass(frozen=True, slots=True)
 class TopLevelLimitScan:
-    """外层 SQL（括号 depth == 0）的 ORDER BY 与尾部 LIMIT 扫描结果。"""
+    """外层 SQL（括号 depth == 0）的 ORDER BY 与尾部 LIMIT / FETCH 扫描结果。"""
 
     has_order_by: bool
     limit_start: int | None
@@ -26,16 +45,79 @@ class TopLevelLimitScan:
     limit_count: int | None
     offset: int
     trailing_semicolon: str
+    clause_kind: Literal["limit", "fetch"] | None = None
 
 
 @dataclass(frozen=True, slots=True)
-class ExportLimitResult:
-    """导出 SQL 顶层 LIMIT 裁决与改写结果。"""
+class _DialectLexFlags:
+    """单个 SQL 方言的词法特性开关集合。"""
 
-    sql: str
-    limit_mode: str
-    top_n_limit: int | None = None
-    stripped_preview_limit: int | None = None
+    backslash_escape: bool
+    hash_comment: bool
+    pg_escape_string: bool
+    backtick_quote: bool
+    dollar_quote: bool
+    nested_block_comment: bool
+
+
+def _dialect_flags(dialect: str) -> _DialectLexFlags:
+    """根据 SQL 方言返回词法特性开关集合。"""
+    eff = (dialect or "ansi").strip().lower()
+    return _DialectLexFlags(
+        backslash_escape=eff in _BACKSLASH_ESCAPE_DIALECTS,
+        hash_comment=eff in _HASH_COMMENT_DIALECTS,
+        pg_escape_string=eff in _PG_ESCAPE_STRING_DIALECTS,
+        backtick_quote=eff in _BACKTICK_QUOTE_DIALECTS,
+        dollar_quote=eff in _DOLLAR_QUOTE_DIALECTS,
+        nested_block_comment=eff in _NESTED_BLOCK_COMMENT_DIALECTS,
+    )
+
+
+def _find_line_comment_end(text: str, start: int) -> int:
+    """定位单行注释结尾位置（同时识别独立 `\\r`、`\\n` 与 `\\r\\n`）。"""
+    n = len(text)
+    pos = start
+    while pos < n:
+        ch = text[pos]
+        if ch == "\n":
+            return pos + 1
+        if ch == "\r":
+            return pos + 2 if pos + 1 < n and text[pos + 1] == "\n" else pos + 1
+        pos += 1
+    return n
+
+
+def _skip_block_comment(text: str, start: int, *, nested: bool) -> int:
+    """跳过 `/* ... */` 块注释；`nested=True` 时支持 PG/DuckDB 嵌套块注释深度计数。"""
+    n = len(text)
+    if not nested:
+        end = text.find("*/", start + 2)
+        return n if end < 0 else end + 2
+    depth = 1
+    pos = start + 2
+    while pos < n and depth > 0:
+        ch = text[pos]
+        nxt = text[pos + 1] if pos + 1 < n else ""
+        if ch == "/" and nxt == "*":
+            depth += 1
+            pos += 2
+            continue
+        if ch == "*" and nxt == "/":
+            depth -= 1
+            pos += 2
+            continue
+        pos += 1
+    return pos
+
+
+def _is_pg_escape_string_prefix(text: str, quote_pos: int) -> bool:
+    """判断位于 `quote_pos` 的单引号是否紧跟独立 `E` / `e` 前缀（避免误伤 `LIKE'...'`）。"""
+    if quote_pos <= 0 or text[quote_pos - 1] not in ("E", "e"):
+        return False
+    if quote_pos == 1:
+        return True
+    prev = text[quote_pos - 2]
+    return not (prev.isalnum() or prev == "_")
 
 
 def _match_dollar_tag(text: str, pos: int) -> str | None:
@@ -54,11 +136,17 @@ def _match_dollar_tag(text: str, pos: int) -> str | None:
     return None
 
 
-def _advance_in_quote(text: str, pos: int, quote: str) -> tuple[str | None, int]:
-    """在当前引号上下文中推进一步（`'...'` 兼容 MySQL `\\'` 及 SQL `''`；`"` / `` ` `` 仅按双写转义）。"""
+def _advance_in_quote(
+    text: str,
+    pos: int,
+    quote: str,
+    *,
+    backslash_escape: bool,
+) -> tuple[str | None, int]:
+    """在当前引号上下文中推进一步（仅当 `backslash_escape=True` 时对单引号跳过 `\\x`）。"""
     ch = text[pos]
     nxt = text[pos + 1] if pos + 1 < len(text) else ""
-    if quote == "'" and ch == "\\" and pos + 1 < len(text):
+    if quote == "'" and backslash_escape and ch == "\\" and pos + 1 < len(text):
         return quote, pos + 2
     if ch == quote:
         if nxt == quote:
@@ -67,8 +155,8 @@ def _advance_in_quote(text: str, pos: int, quote: str) -> tuple[str | None, int]
     return quote, pos + 1
 
 
-def _skip_ws_and_comments(text: str, pos: int) -> int:
-    """从指定位置跳过空白与 `--` / `#` 单行注释及 `/* ... */` 块注释。"""
+def _skip_ws_and_comments(text: str, pos: int, *, flags: _DialectLexFlags) -> int:
+    """从指定位置跳过空白与 `--`（及方言允许时的 `#`）单行注释和 `/* ... */` 块注释。"""
     n = len(text)
     i = pos
     while i < n:
@@ -77,23 +165,23 @@ def _skip_ws_and_comments(text: str, pos: int) -> int:
         if ch.isspace():
             i += 1
             continue
-        if (ch == "-" and nxt == "-") or ch == "#":
-            nl = text.find("\n", i + (2 if ch == "-" else 1))
-            i = n if nl < 0 else nl + 1
+        if (ch == "-" and nxt == "-") or (flags.hash_comment and ch == "#"):
+            i = _find_line_comment_end(text, i + (2 if ch == "-" else 1))
             continue
         if ch == "/" and nxt == "*":
-            end = text.find("*/", i + 2)
-            i = n if end < 0 else end + 2
+            i = _skip_block_comment(text, i, nested=flags.nested_block_comment)
             continue
         break
     return i
 
 
-def _collapse_comments(text: str) -> str:
-    """引号感知地将注释（`--`、`#`、`/* */`）折叠为单个空格，便于解析含中间注释的 SQL 子句。"""
+def _collapse_comments(text: str, *, dialect: str = "ansi") -> str:
+    """方言与引号感知地将注释折叠为单个空格，便于解析含中间注释的 SQL 子句。"""
+    flags = _dialect_flags(dialect)
     n = len(text)
     i = 0
     quote: str | None = None
+    quote_bs = False
     dollar_tag: str | None = None
     out: list[str] = []
 
@@ -108,35 +196,38 @@ def _collapse_comments(text: str) -> str:
                 i += 1
             continue
         if quote is not None:
-            next_quote, next_i = _advance_in_quote(text, i, quote)
+            next_quote, next_i = _advance_in_quote(text, i, quote, backslash_escape=quote_bs)
             out.append(text[i:next_i])
             quote = next_quote
+            if quote is None:
+                quote_bs = False
             i = next_i
             continue
 
         ch = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
-        if ch == "$":
+        if flags.dollar_quote and ch == "$":
             tag = _match_dollar_tag(text, i)
             if tag is not None:
                 dollar_tag = tag
                 out.append(tag)
                 i += len(tag)
                 continue
-        if ch in ("'", '"', "`"):
+        if ch in ("'", '"') or (flags.backtick_quote and ch == "`"):
             quote = ch
+            quote_bs = ch == "'" and (
+                flags.backslash_escape or (flags.pg_escape_string and _is_pg_escape_string_prefix(text, i))
+            )
             out.append(ch)
             i += 1
             continue
-        if (ch == "-" and nxt == "-") or ch == "#":
-            nl = text.find("\n", i + (2 if ch == "-" else 1))
+        if (ch == "-" and nxt == "-") or (flags.hash_comment and ch == "#"):
             out.append(" ")
-            i = n if nl < 0 else nl + 1
+            i = _find_line_comment_end(text, i + (2 if ch == "-" else 1))
             continue
         if ch == "/" and nxt == "*":
-            end = text.find("*/", i + 2)
             out.append(" ")
-            i = n if end < 0 else end + 2
+            i = _skip_block_comment(text, i, nested=flags.nested_block_comment)
             continue
         out.append(ch)
         i += 1
@@ -144,11 +235,13 @@ def _collapse_comments(text: str) -> str:
     return "".join(out)
 
 
-def strip_trailing_sql_comments(text: str) -> str:
-    """引号感知地剥离 SQL 片段末尾的 `-- ...`、`# ...` 与 `/* ... */` 注释及空白。"""
+def strip_trailing_sql_comments(text: str, *, dialect: str = "ansi") -> str:
+    """方言与引号感知地剥离 SQL 片段末尾的 `-- ...`、`/* ... */`（及方言允许时的 `# ...`）注释与空白。"""
+    flags = _dialect_flags(dialect)
     n = len(text)
     i = 0
     quote: str | None = None
+    quote_bs = False
     dollar_tag: str | None = None
     last_code_end = 0
 
@@ -162,31 +255,34 @@ def strip_trailing_sql_comments(text: str) -> str:
             last_code_end = i
             continue
         if quote is not None:
-            quote, i = _advance_in_quote(text, i, quote)
+            quote, i = _advance_in_quote(text, i, quote, backslash_escape=quote_bs)
+            if quote is None:
+                quote_bs = False
             last_code_end = i
             continue
 
         ch = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
-        if ch == "$":
+        if flags.dollar_quote and ch == "$":
             tag = _match_dollar_tag(text, i)
             if tag is not None:
                 dollar_tag = tag
                 i += len(tag)
                 last_code_end = i
                 continue
-        if ch in ("'", '"', "`"):
+        if ch in ("'", '"') or (flags.backtick_quote and ch == "`"):
             quote = ch
+            quote_bs = ch == "'" and (
+                flags.backslash_escape or (flags.pg_escape_string and _is_pg_escape_string_prefix(text, i))
+            )
             i += 1
             last_code_end = i
             continue
-        if (ch == "-" and nxt == "-") or ch == "#":
-            nl = text.find("\n", i + (2 if ch == "-" else 1))
-            i = n if nl < 0 else nl + 1
+        if (ch == "-" and nxt == "-") or (flags.hash_comment and ch == "#"):
+            i = _find_line_comment_end(text, i + (2 if ch == "-" else 1))
             continue
         if ch == "/" and nxt == "*":
-            end = text.find("*/", i + 2)
-            i = n if end < 0 else end + 2
+            i = _skip_block_comment(text, i, nested=flags.nested_block_comment)
             continue
         if not ch.isspace():
             last_code_end = i + 1
@@ -195,22 +291,28 @@ def strip_trailing_sql_comments(text: str) -> str:
     return text[:last_code_end]
 
 
-def scan_top_level_order_and_limit(sql: str) -> TopLevelLimitScan:
-    """单趟扫描括号深度 `depth == 0` 的顶层 SQL，识别外层 `ORDER BY` 与末尾 `LIMIT`（含前置/后置 `OFFSET`）。
+def scan_top_level_order_and_limit(sql: str, *, dialect: str = "ansi") -> TopLevelLimitScan:
+    """单趟扫描括号深度 `depth == 0` 的顶层 SQL，识别外层 `ORDER BY` 与尾部 `LIMIT` / `FETCH`。
 
-    严格忽略字符串、双引号/反引号标识符、PG 美元引号、单行/块注释及 CTE / 子查询内部的 `LIMIT`；
-    当遇顶层 `UNION` / `INTERSECT` / `EXCEPT` 时重置前段语句的外层 `ORDER BY`/`LIMIT` 状态。
+    方言感知引号/注释规则：
+    - 默认 `dialect="ansi"` 关闭单引号 `\\` 转义、`#` 行注释与反引号引号，仅对独立 `E'...'`/`e'...'`
+      启用反斜杠转义；启用美元引号；
+    - `mysql` / `starrocks` / `doris` 开启单引号 `\\` 默认转义、`#` 行注释与反引号引号，不启用美元引号；
+    - `postgres` / `postgresql` / `duckdb` 支持嵌套 `/* /* ... */ */` 块注释与美元引号；
+    - 遇顶层 `UNION` / `INTERSECT` / `EXCEPT` 时重置前段语句的外层 `ORDER BY`/`OFFSET`/`LIMIT`/`FETCH` 状态。
     """
+    flags = _dialect_flags(dialect)
     n = len(sql)
     i = 0
     depth = 0
     quote: str | None = None
+    quote_bs = False
     dollar_tag: str | None = None
     last_order_by = False
-    last_limit_kw: int | None = None
-    last_limit_body_start: int | None = None
-    last_offset_kw: int | None = None
-    last_offset_body_start: int | None = None
+    cur_offset_kw: int | None = None
+    cur_offset_body_start: int | None = None
+    # 快照元组：(clause_kind, kw_start, body_start, paired_offset_kw, paired_offset_body_start)
+    last_clause: tuple[Literal["limit", "fetch"], int, int, int | None, int | None] | None = None
 
     while i < n:
         if dollar_tag is not None:
@@ -221,28 +323,31 @@ def scan_top_level_order_and_limit(sql: str) -> TopLevelLimitScan:
                 i += 1
             continue
         if quote is not None:
-            quote, i = _advance_in_quote(sql, i, quote)
+            quote, i = _advance_in_quote(sql, i, quote, backslash_escape=quote_bs)
+            if quote is None:
+                quote_bs = False
             continue
 
         ch = sql[i]
         nxt = sql[i + 1] if i + 1 < n else ""
-        if ch == "$":
+        if flags.dollar_quote and ch == "$":
             tag = _match_dollar_tag(sql, i)
             if tag is not None:
                 dollar_tag = tag
                 i += len(tag)
                 continue
-        if ch in ("'", '"', "`"):
+        if ch in ("'", '"') or (flags.backtick_quote and ch == "`"):
             quote = ch
+            quote_bs = ch == "'" and (
+                flags.backslash_escape or (flags.pg_escape_string and _is_pg_escape_string_prefix(sql, i))
+            )
             i += 1
             continue
-        if (ch == "-" and nxt == "-") or ch == "#":
-            nl = sql.find("\n", i + (2 if ch == "-" else 1))
-            i = n if nl < 0 else nl + 1
+        if (ch == "-" and nxt == "-") or (flags.hash_comment and ch == "#"):
+            i = _find_line_comment_end(sql, i + (2 if ch == "-" else 1))
             continue
         if ch == "/" and nxt == "*":
-            end = sql.find("*/", i + 2)
-            i = n if end < 0 else end + 2
+            i = _skip_block_comment(sql, i, nested=flags.nested_block_comment)
             continue
         if ch == "(":
             depth += 1
@@ -260,28 +365,32 @@ def scan_top_level_order_and_limit(sql: str) -> TopLevelLimitScan:
             word = sql[i:j].upper()
             if word in ("UNION", "INTERSECT", "EXCEPT"):
                 last_order_by = False
-                last_limit_kw = None
-                last_limit_body_start = None
-                last_offset_kw = None
-                last_offset_body_start = None
+                cur_offset_kw = None
+                cur_offset_body_start = None
+                last_clause = None
             elif word == "ORDER":
-                by_start = _skip_ws_and_comments(sql, j)
+                by_start = _skip_ws_and_comments(sql, j, flags=flags)
                 if sql[by_start : by_start + 2].upper() == "BY" and (
                     by_start + 2 >= n or not (sql[by_start + 2].isalnum() or sql[by_start + 2] == "_")
                 ):
                     last_order_by = True
             elif word == "OFFSET":
-                if last_limit_kw is None:
-                    last_offset_kw = i
-                    last_offset_body_start = j
+                # 无条件刷新当前 OFFSET 位置，避免前序列名 `limit` 遮挡后续 `OFFSET ... FETCH ...`
+                cur_offset_kw = i
+                cur_offset_body_start = j
             elif word == "LIMIT":
-                last_limit_kw = i
-                last_limit_body_start = j
+                last_clause = ("limit", i, j, cur_offset_kw, cur_offset_body_start)
+                cur_offset_kw = None
+                cur_offset_body_start = None
+            elif word == "FETCH":
+                last_clause = ("fetch", i, j, cur_offset_kw, cur_offset_body_start)
+                cur_offset_kw = None
+                cur_offset_body_start = None
             i = j
             continue
         i += 1
 
-    if last_limit_kw is None or last_limit_body_start is None:
+    if last_clause is None:
         return TopLevelLimitScan(
             has_order_by=last_order_by,
             limit_start=None,
@@ -289,41 +398,61 @@ def scan_top_level_order_and_limit(sql: str) -> TopLevelLimitScan:
             limit_count=None,
             offset=0,
             trailing_semicolon="",
+            clause_kind=None,
         )
 
-    tail = _collapse_comments(sql[last_limit_body_start:]).strip()
-    match = _TAIL_LIMIT_RE.match(tail)
-    if not match:
-        return TopLevelLimitScan(
-            has_order_by=last_order_by,
-            limit_start=None,
-            limit_end=None,
-            limit_count=None,
-            offset=0,
-            trailing_semicolon="",
-        )
+    clause_kind, kw_start, body_start, paired_off_kw, paired_off_body_start = last_clause
+    tail = _collapse_comments(sql[body_start:], dialect=dialect).strip()
+    if clause_kind == "limit":
+        match = _TAIL_LIMIT_RE.match(tail)
+        if not match:
+            return TopLevelLimitScan(
+                has_order_by=last_order_by,
+                limit_start=None,
+                limit_end=None,
+                limit_count=None,
+                offset=0,
+                trailing_semicolon="",
+                clause_kind=None,
+            )
+        cnt_str = match.group("cnt1") or match.group("cnt2")
+        off_str: str | None = match.group("off") or match.group("off2")
+        limit_count: int | None = int(cnt_str) if cnt_str and cnt_str.isdigit() else None
+        offset_val = int(off_str) if off_str and off_str.isdigit() else 0
+        semi = match.group("semi") or ""
+    else:
+        match = _TAIL_FETCH_RE.match(tail)
+        if not match:
+            return TopLevelLimitScan(
+                has_order_by=last_order_by,
+                limit_start=None,
+                limit_end=None,
+                limit_count=None,
+                offset=0,
+                trailing_semicolon="",
+                clause_kind=None,
+            )
+        cnt_fetch = match.group("cnt") or match.group("cnt_p")
+        limit_count = int(cnt_fetch) if cnt_fetch else 1
+        off_str = None
+        offset_val = 0
+        semi = match.group("semi") or ""
 
-    cnt_str = match.group("cnt1") or match.group("cnt2")
-    off_str = match.group("off") or match.group("off2")
-    limit_count = int(cnt_str) if cnt_str and cnt_str.isdigit() else None
-    offset_val = int(off_str) if off_str and off_str.isdigit() else 0
-    semi = match.group("semi") or ""
-    limit_start = last_limit_kw
-
-    # 支持 PostgreSQL `OFFSET M LIMIT N`（前置 OFFSET）
+    limit_start = kw_start
+    # 兼容前置 OFFSET（`OFFSET N [ROW|ROWS] LIMIT M` 与 `OFFSET N [ROW|ROWS] FETCH ...`）
     if (
         off_str is None
-        and last_offset_kw is not None
-        and last_offset_body_start is not None
-        and last_offset_kw < last_limit_kw
+        and paired_off_kw is not None
+        and paired_off_body_start is not None
+        and paired_off_kw < kw_start
     ):
-        between_raw = _collapse_comments(sql[last_offset_body_start:last_limit_kw]).strip()
+        between_raw = _collapse_comments(sql[paired_off_body_start:kw_start], dialect=dialect).strip()
         pre_match = _PRE_OFFSET_RE.match(between_raw)
         if pre_match:
             offset_val = int(pre_match.group("off"))
-            limit_start = last_offset_kw
+            limit_start = paired_off_kw
 
-    limit_end = len(strip_trailing_sql_comments(sql))
+    limit_end = len(strip_trailing_sql_comments(sql, dialect=dialect))
     return TopLevelLimitScan(
         has_order_by=last_order_by,
         limit_start=limit_start,
@@ -331,56 +460,28 @@ def scan_top_level_order_and_limit(sql: str) -> TopLevelLimitScan:
         limit_count=limit_count,
         offset=offset_val,
         trailing_semicolon=semi,
+        clause_kind=clause_kind,
     )
 
 
-def strip_or_preserve_export_limit(
+def strip_top_level_limit(
     sql: str,
     *,
-    user_goal: str = "",
-    query_code: str | None = None,
-    top_n_intent_pattern: re.Pattern[str] | None = None,
-    default_top_cap: int = 100,
-    explicit_top_cap: int = 500,
-) -> ExportLimitResult:
-    """结合用户意图与顶层 `ORDER BY` 语义，智能决定保留 Top-N 还是剥离抽样预览 `LIMIT`。"""
-    raw_sql = (sql or "").strip()
-    if not raw_sql:
-        return ExportLimitResult(sql=raw_sql, limit_mode="full_export_capped")
+    dialect: str = "ansi",
+    preserve_semicolon: bool = True,
+    scan: TopLevelLimitScan | None = None,
+) -> str:
+    """剥离 SQL 顶层尾部 `LIMIT` / `FETCH`（含前置或后置 `OFFSET`），并清理残留尾部注释。
 
-    scan = scan_top_level_order_and_limit(raw_sql)
-    if scan.limit_start is None:
-        return ExportLimitResult(sql=raw_sql, limit_mode="full_export_capped")
-
-    intent_text = f"{user_goal or ''} {query_code or ''}"
-    intent_re = top_n_intent_pattern or _DEFAULT_TOP_N_INTENT_RE
-    intent_matches = list(intent_re.finditer(intent_text))
-    explicit_nums = [int(num) for m in intent_matches for num in re.findall(r"\d+", m.group(0))]
-    max_top_cap = (
-        explicit_top_cap
-        if (explicit_nums and scan.limit_count is not None and scan.limit_count in explicit_nums)
-        else default_top_cap
-    )
-    is_top_n = bool(
-        scan.has_order_by
-        and scan.offset == 0
-        and scan.limit_count is not None
-        and 1 <= scan.limit_count <= max_top_cap
-        and bool(intent_matches)
-    )
-    if is_top_n:
-        return ExportLimitResult(
-            sql=raw_sql,
-            limit_mode="preserved_top_n",
-            top_n_limit=scan.limit_count,
-        )
-
-    prefix_raw = raw_sql[: scan.limit_start].rstrip()
-    stripped = strip_trailing_sql_comments(prefix_raw).rstrip() if scan.trailing_semicolon else prefix_raw
-    if scan.trailing_semicolon:
-        stripped = f"{stripped};"
-    return ExportLimitResult(
-        sql=stripped,
-        limit_mode="full_export_capped",
-        stripped_preview_limit=scan.limit_count,
-    )
+    直接使用未 `.strip()` 的原串按 `eff_scan.limit_start` 切片，避免前导空白导致的偏移错位。
+    """
+    if not sql or not sql.strip():
+        return sql
+    eff_scan = scan if scan is not None else scan_top_level_order_and_limit(sql, dialect=dialect)
+    if eff_scan.limit_start is None:
+        return sql
+    prefix_raw = sql[: eff_scan.limit_start].rstrip()
+    stripped = strip_trailing_sql_comments(prefix_raw, dialect=dialect).rstrip()
+    if preserve_semicolon and eff_scan.trailing_semicolon:
+        return f"{stripped};"
+    return stripped

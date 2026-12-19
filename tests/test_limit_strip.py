@@ -1,12 +1,10 @@
-"""safe-sql 顶层 LIMIT / ORDER BY 词法扫描与导出剥离单元测试。"""
+"""safe-sql 顶层 LIMIT / FETCH / ORDER BY 方言感知词法扫描与剥离单元测试。"""
 
 from __future__ import annotations
 
-import re
-
 from tidaltolabs.safe_sql import (
     scan_top_level_order_and_limit,
-    strip_or_preserve_export_limit,
+    strip_top_level_limit,
     strip_trailing_sql_comments,
 )
 
@@ -14,7 +12,11 @@ from tidaltolabs.safe_sql import (
 def test_strip_trailing_sql_comments_preserves_string_literals_and_dollar_quotes() -> None:
     """单引号/PG 美元引号内的 `--`、`#` 与 `/* */` 绝对不可误剥，仅剥离真实尾部注释。"""
     s1 = "100 -- 预览行数 'quote'\n# mysql\n/* tail */  "
-    assert strip_trailing_sql_comments(s1) == "100"
+    assert strip_trailing_sql_comments(s1, dialect="mysql") == "100"
+
+    # ANSI/PG 方言默认不把 `#` 当注释
+    s_pg_hash = "SELECT a #>> '{k}' FROM t -- tail"
+    assert strip_trailing_sql_comments(s_pg_hash, dialect="postgres") == "SELECT a #>> '{k}' FROM t"
 
     s2 = "'abc -- keep /* not comment */'  -- real tail"
     assert strip_trailing_sql_comments(s2) == "'abc -- keep /* not comment */'"
@@ -27,46 +29,133 @@ def test_strip_trailing_sql_comments_preserves_string_literals_and_dollar_quotes
 
 
 def test_scan_top_level_order_and_limit_dialects_and_nesting() -> None:
-    """验证各 SQL 方言 LIMIT/OFFSET、中间注释、引号与美元引号保护、窗口函数边界与 UNION/EXCEPT 重置。"""
+    """验证各 SQL 方言 LIMIT/FETCH/OFFSET、中间注释、引号与美元引号保护及 UNION/EXCEPT 重置。"""
     sc1 = scan_top_level_order_and_limit("SELECT id, name FROM t ORDER /* mid */ BY score DESC LIMIT /* c */ 20;")
     assert sc1.has_order_by is True
+    assert sc1.clause_kind == "limit"
     assert sc1.limit_count == 20
     assert sc1.offset == 0
     assert sc1.trailing_semicolon == ";"
     assert sc1.limit_start is not None and sc1.limit_end is not None
 
-    sc2 = scan_top_level_order_and_limit("SELECT * FROM t LIMIT 50 /* c */ OFFSET 100 # tail")
+    # MySQL `#` 行注释
+    sc2 = scan_top_level_order_and_limit("SELECT * FROM t LIMIT 50 /* c */ OFFSET 100 # tail", dialect="mysql")
     assert sc2.has_order_by is False
+    assert sc2.clause_kind == "limit"
     assert sc2.limit_count == 50
     assert sc2.offset == 100
 
     sc3 = scan_top_level_order_and_limit("SELECT * FROM t ORDER BY id LIMIT 10, 25")
     assert sc3.has_order_by is True
+    assert sc3.clause_kind == "limit"
     assert sc3.offset == 10
     assert sc3.limit_count == 25
 
-    # PostgreSQL 前置 OFFSET M LIMIT N
-    sc_pg_off = scan_top_level_order_and_limit("SELECT * FROM t ORDER BY id OFFSET 10 LIMIT 20;")
+    # OFFSET N ROW[S] LIMIT M 与 LIMIT M OFFSET N ROW[S]
+    sc_pg_off = scan_top_level_order_and_limit("SELECT * FROM t ORDER BY id OFFSET 10 ROWS LIMIT 20;")
     assert sc_pg_off.offset == 10
     assert sc_pg_off.limit_count == 20
+    assert sc_pg_off.clause_kind == "limit"
     assert sc_pg_off.trailing_semicolon == ";"
+
+    sc_pg_off_post = scan_top_level_order_and_limit("SELECT * FROM t ORDER BY id LIMIT 20 OFFSET 10 ROW")
+    assert sc_pg_off_post.offset == 10
+    assert sc_pg_off_post.limit_count == 20
+    assert sc_pg_off_post.clause_kind == "limit"
+
+    # ANSI FETCH FIRST / NEXT [N] ROW[S] ONLY | WITH TIES
+    sc_fetch = scan_top_level_order_and_limit("SELECT * FROM t ORDER BY id FETCH FIRST 15 ROWS ONLY;")
+    assert sc_fetch.clause_kind == "fetch"
+    assert sc_fetch.limit_count == 15
+    assert sc_fetch.offset == 0
+    assert sc_fetch.trailing_semicolon == ";"
+
+    sc_fetch_one = scan_top_level_order_and_limit("SELECT * FROM t ORDER BY id FETCH NEXT ROW WITH TIES")
+    assert sc_fetch_one.clause_kind == "fetch"
+    assert sc_fetch_one.limit_count == 1
+    assert sc_fetch_one.offset == 0
+
+    # 列名 `limit` 不得遮挡后续 `OFFSET 10 ROWS FETCH FIRST 20 ROWS ONLY`
+    sc_col_limit = scan_top_level_order_and_limit(
+        "SELECT limit FROM t ORDER BY id OFFSET 10 ROWS FETCH FIRST 20 ROWS ONLY;"
+    )
+    assert sc_col_limit.clause_kind == "fetch"
+    assert sc_col_limit.offset == 10
+    assert sc_col_limit.limit_count == 20
+    assert sc_col_limit.trailing_semicolon == ";"
 
     sc_all = scan_top_level_order_and_limit("SELECT * FROM t ORDER BY id LIMIT ALL")
     assert sc_all.limit_start is not None
     assert sc_all.limit_count is None
+    assert sc_all.clause_kind == "limit"
 
-    # 引号内反斜杠（单引号）、双引号结尾反斜杠（ANSI 不转义）、反引号及美元引号边界保护
-    quoted = (
-        r"""SELECT 'it\'s LIMIT 1', "col\\", `tbl``LIMIT`, $$foo ORDER BY LIMIT 9$$, $1 """
+    # MySQL 方言引号反斜杠转义与反引号保护（MySQL 不启用美元引号）
+    quoted_mysql = (
+        r"""SELECT 'it\'s LIMIT 1', "col\\", `tbl``LIMIT`, $1 """
         "AS order_id, ROW_NUMBER() OVER (ORDER BY id) FROM t WHERE LIMIT_FLAG = 1"
     )
-    sc_quoted = scan_top_level_order_and_limit(quoted)
-    assert sc_quoted.limit_start is None
-    assert sc_quoted.has_order_by is False
+    sc_quoted_mysql = scan_top_level_order_and_limit(quoted_mysql, dialect="mysql")
+    assert sc_quoted_mysql.limit_start is None
+    assert sc_quoted_mysql.has_order_by is False
+    assert sc_quoted_mysql.clause_kind is None
+
+    # MySQL 不将 `$$` 视为美元引号定界符
+    sc_mysql_dollar = scan_top_level_order_and_limit("SELECT '$$', id FROM t LIMIT 4", dialect="mysql")
+    assert sc_mysql_dollar.limit_count == 4
+    sc_mysql_dollar_bare = scan_top_level_order_and_limit("SELECT $$ FROM t LIMIT 8", dialect="mysql")
+    assert sc_mysql_dollar_bare.limit_count == 8
+
+    # PG 美元引号保护；且 PG 不把反引号当引号
+    sc_pg_dollar = scan_top_level_order_and_limit("SELECT $$foo ORDER BY LIMIT 9$$ FROM t", dialect="postgres")
+    assert sc_pg_dollar.limit_start is None
+    assert sc_pg_dollar.has_order_by is False
+    sc_pg_backtick = scan_top_level_order_and_limit("SELECT a ` b FROM t LIMIT 9", dialect="postgres")
+    assert sc_pg_backtick.limit_count == 9
+
+    # 行注释识别独立 `\r` 与 `\r\n`
+    sc_cr = scan_top_level_order_and_limit("SELECT id FROM t -- c\rLIMIT 5")
+    assert sc_cr.limit_count == 5
+    assert strip_top_level_limit("SELECT id FROM t -- c\rLIMIT 5") == "SELECT id FROM t"
+
+    # PG / DuckDB 嵌套块注释深度计数
+    for nested_dialect in ("postgres", "duckdb"):
+        sc_nested_cmt = scan_top_level_order_and_limit(
+            "SELECT id FROM t /* outer /* inner */ LIMIT 10 */",
+            dialect=nested_dialect,
+        )
+        assert sc_nested_cmt.limit_start is None
+        sc_nested_real = scan_top_level_order_and_limit(
+            "SELECT id FROM t /* outer /* inner */ still comment */ LIMIT 6",
+            dialect=nested_dialect,
+        )
+        assert sc_nested_real.limit_count == 6
+
+    # FETCH 兼容可选括号整数：`FETCH FIRST (5) ROWS ONLY`
+    sc_fetch_paren = scan_top_level_order_and_limit("SELECT id FROM t ORDER BY id FETCH FIRST (5) ROWS ONLY;")
+    assert sc_fetch_paren.clause_kind == "fetch"
+    assert sc_fetch_paren.limit_count == 5
+    assert sc_fetch_paren.trailing_semicolon == ";"
+    assert strip_top_level_limit("SELECT id FROM t ORDER BY id FETCH FIRST (5) ROWS ONLY;") == (
+        "SELECT id FROM t ORDER BY id;"
+    )
+
+    # ANSI/PG 方言默认关闭 `\` 转义，`'C:\'` 正确闭合；独立 `E'...'` 开启转义，但 `LIKE'C:\'` 不误伤
+    sc_win_path = scan_top_level_order_and_limit(r"SELECT * FROM t WHERE p = 'C:\' LIMIT 5")
+    assert sc_win_path.limit_count == 5
+
+    sc_like_path = scan_top_level_order_and_limit(r"SELECT * FROM t WHERE p LIKE'C:\' LIMIT 7")
+    assert sc_like_path.limit_count == 7
+
+    sc_pg_e = scan_top_level_order_and_limit(r"SELECT E'it\'s LIMIT 99' FROM t LIMIT 3", dialect="postgres")
+    assert sc_pg_e.limit_count == 3
+
+    sc_pg_hash_op = scan_top_level_order_and_limit("SELECT doc #>> '{a,b}' FROM t LIMIT 6", dialect="postgres")
+    assert sc_pg_hash_op.limit_count == 6
 
     # 非尾部 LIMIT 后接非常规非数字表达式触发安全回退
     sc_bad_tail = scan_top_level_order_and_limit("SELECT * FROM t LIMIT abc")
     assert sc_bad_tail.limit_start is None
+    assert sc_bad_tail.clause_kind is None
 
     # 字符串/注释/子查询/CTE 内含 LIMIT 不得误识别为外层 LIMIT
     nested = (
@@ -84,50 +173,27 @@ def test_scan_top_level_order_and_limit_dialects_and_nesting() -> None:
     assert sc_union.limit_count == 20
 
 
-def test_strip_or_preserve_export_limit_policy() -> None:
-    """验证导出 Top-N 意图保留、自定义正则联动数字阈值、前导行注释分号保留及剥离边界。"""
-    # 无 LIMIT 原样返回
-    assert strip_or_preserve_export_limit("SELECT a FROM t").sql == "SELECT a FROM t"
+def test_strip_top_level_limit_offsets_and_comments() -> None:
+    """验证 strip_top_level_limit 前导空白偏移精确、残留注释清理与分号保留控制。"""
+    assert strip_top_level_limit("SELECT a FROM t") == "SELECT a FROM t"
+    assert strip_top_level_limit("  ") == "  "
 
-    sql_top20 = "SELECT dept, amt FROM sales ORDER BY amt DESC -- 排序\nLIMIT 20; -- preview"
-    res_strip = strip_or_preserve_export_limit(sql_top20, user_goal="导出全部部门明细")
-    assert res_strip.limit_mode == "full_export_capped"
-    assert res_strip.stripped_preview_limit == 20
-    # 剥离尾注释后再补分号，分号不会被 `-- 排序` 吞入行注释
-    assert res_strip.sql == "SELECT dept, amt FROM sales ORDER BY amt DESC;"
-
-    res_keep = strip_or_preserve_export_limit(sql_top20, user_goal="查看消费前20名排行")
-    assert res_keep.limit_mode == "preserved_top_n"
-    assert res_keep.top_n_limit == 20
-    assert res_keep.sql == sql_top20
-
-    # MySQL offset=0 语法保留 Top-N + 显式 500 边界放宽 + query_code 传参
-    res_mysql_zero = strip_or_preserve_export_limit(
-        "SELECT dept, amt FROM sales ORDER BY amt DESC LIMIT 0, 500",
-        query_code="top 500",
+    # 前导空白不导致偏移错位，且清除剥离后残留行注释避免吞掉分号
+    sql_leading = "   SELECT dept, amt FROM sales ORDER BY amt DESC -- 排序\nLIMIT 20; -- preview"
+    assert strip_top_level_limit(sql_leading) == "   SELECT dept, amt FROM sales ORDER BY amt DESC;"
+    assert strip_top_level_limit(sql_leading, preserve_semicolon=False) == (
+        "   SELECT dept, amt FROM sales ORDER BY amt DESC"
     )
-    assert res_mysql_zero.limit_mode == "preserved_top_n"
-    assert res_mysql_zero.top_n_limit == 500
 
-    res_over_500 = strip_or_preserve_export_limit(
-        "SELECT dept, amt FROM sales ORDER BY amt DESC LIMIT 501",
-        user_goal="top 501",
-    )
-    assert res_over_500.limit_mode == "full_export_capped"
+    # 剥离前置 OFFSET + FETCH
+    sql_fetch = "SELECT limit FROM t ORDER BY id OFFSET 10 ROWS FETCH FIRST 20 ROWS ONLY;"
+    assert strip_top_level_limit(sql_fetch) == "SELECT limit FROM t ORDER BY id;"
 
-    # 前置 OFFSET 10 LIMIT 20 必须整体剥离并视为分页（不误留 Top-N）
-    res_pg_off = strip_or_preserve_export_limit(
-        "SELECT dept FROM sales ORDER BY amt DESC OFFSET 10 LIMIT 20;",
-        user_goal="前20名",
-    )
-    assert res_pg_off.limit_mode == "full_export_capped"
-    assert res_pg_off.sql == "SELECT dept FROM sales ORDER BY amt DESC;"
+    # 剥离前置 OFFSET + LIMIT
+    sql_pg_off = "SELECT dept FROM sales ORDER BY amt DESC OFFSET 10 ROW LIMIT 20;"
+    assert strip_top_level_limit(sql_pg_off) == "SELECT dept FROM sales ORDER BY amt DESC;"
 
-    # 自定义意图正则直接从匹配片段提取显式数字上限（支持 > 100 如 200）
-    custom_res = strip_or_preserve_export_limit(
-        "SELECT x FROM t ORDER BY x LIMIT 200",
-        user_goal="head 200",
-        top_n_intent_pattern=re.compile(r"head\s+\d+", re.IGNORECASE),
-    )
-    assert custom_res.limit_mode == "preserved_top_n"
-    assert strip_or_preserve_export_limit("  ").sql == ""
+    # 复用预扫描结果
+    sql_mysql = "SELECT a FROM t LIMIT 50 # c"
+    pre_scan = scan_top_level_order_and_limit(sql_mysql, dialect="mysql")
+    assert strip_top_level_limit(sql_mysql, dialect="mysql", scan=pre_scan) == "SELECT a FROM t"

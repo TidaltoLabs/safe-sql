@@ -10,7 +10,22 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from .schema import NAME_RE, PARAM_TYPES, coerce_params, validate_params_schema
+from .schema import (
+    FLOAT_ABS_MAX,
+    FLOAT_ABS_MIN,
+    INT64_MAX,
+    INT64_MIN,
+    NAME_RE,
+    PARAM_TYPES,
+    check_string_chars,
+    coerce_params,
+    validate_params_schema,
+)
+
+# 布尔字面量渲染为 TRUE/FALSE 关键字的 SQL 方言（其余方言及未指定时保持 1/0）
+_BOOLEAN_KEYWORD_DIALECTS: frozenset[str] = frozenset(
+    {"postgres", "postgresql", "ansi", "duckdb", "trino", "presto", "snowflake", "bigquery"}
+)
 
 PLACEHOLDER_RE = re.compile(r"#\{([^{}]*)\}")
 # PostgreSQL 允许任意非空白/非控制符 Unicode 美元引号标签（如 $$、$tag$、$中$）
@@ -106,7 +121,7 @@ def validate_template(sql_template: Any, params_schema: Any) -> list[str]:
         raw = m.group(1)
         if raw.endswith("?"):
             problems.append(
-                f"不支持可选占位符 #{{{raw}}}：固定查询不支持 #{{name?}} 语法，"
+                f"不支持可选占位符 #{{{raw}}}：模板不支持 #{{name?}} 语法，"
                 "请在 paramsSchema 中通过非 required + default 定义可选参数"
             )
         elif not NAME_RE.fullmatch(raw):
@@ -134,21 +149,40 @@ def validate_template(sql_template: Any, params_schema: Any) -> list[str]:
     return problems
 
 
-def render_literal(value: Any, ptype: str) -> str:
+def render_literal(value: Any, ptype: str, *, dialect: str | None = None) -> str:
     """将类型化后的标量参数渲染为标准 SQL 字面量（负数外包括号、禁止科学计数法与非有限浮点）。"""
     if ptype not in PARAM_TYPES:
         raise ValueError(f"不支持的参数类型 {ptype!r}")
     if ptype == "boolean":
+        if not isinstance(value, bool):
+            raise ValueError(f"布尔参数必须是布尔值，收到 {value!r}")
+        eff_dialect = (dialect or "").strip().lower()
+        if eff_dialect in _BOOLEAN_KEYWORD_DIALECTS:
+            return "TRUE" if value else "FALSE"
         return "1" if value else "0"
     if ptype == "string":
-        return "'" + str(value).replace("'", "''") + "'"
+        if not isinstance(value, str):
+            raise ValueError(f"字符串参数必须是字符串，收到 {value!r}")
+        check_string_chars("value", value)
+        return "'" + value.replace("'", "''") + "'"
     if isinstance(value, bool):
         raise ValueError(f"数值参数不支持布尔值 {value!r}")
-    if isinstance(value, float) and not math.isfinite(value):
-        raise ValueError(f"数值参数必须为有限实数，收到 {value!r}")
-    if ptype == "integer" or isinstance(value, int):
+    if ptype == "integer":
+        if not isinstance(value, int):
+            raise ValueError(f"整数参数必须是整数，收到 {value!r}")
+        if not INT64_MIN <= value <= INT64_MAX:
+            raise ValueError(f"整数参数超出范围，收到 {value!r}")
         literal = str(value)
     else:
+        if not isinstance(value, (int, float)):
+            raise ValueError(f"数值参数必须是数字，收到 {value!r}")
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValueError(f"数值参数必须为有限实数，收到 {value!r}")
+            if value != 0.0 and (abs(value) > FLOAT_ABS_MAX or abs(value) < FLOAT_ABS_MIN):
+                raise ValueError(f"数值参数超出允许的浮点数数量级范围，收到 {value!r}")
+        elif not INT64_MIN <= value <= INT64_MAX:
+            raise ValueError(f"数值参数超出范围，收到 {value!r}")
         try:
             dec = Decimal(str(value))
         except InvalidOperation as exc:
@@ -161,7 +195,13 @@ def render_literal(value: Any, ptype: str) -> str:
     return f"({literal})" if literal.startswith("-") else literal
 
 
-def render_template(sql_template: str, params_schema: dict[str, Any], values: dict[str, Any]) -> str:
+def render_template(
+    sql_template: str,
+    params_schema: dict[str, Any],
+    values: dict[str, Any],
+    *,
+    dialect: str | None = None,
+) -> str:
     """单遍安全渲染参数化 SQL 模板（完成 Schema/模板/参数校验后替换为 SQL 字面量）。"""
     problems = validate_params_schema(params_schema, require_example=False)
     if problems:
@@ -172,6 +212,6 @@ def render_template(sql_template: str, params_schema: dict[str, Any], values: di
     typed = coerce_params(params_schema, values)
     properties: dict[str, Any] = params_schema.get("properties") or {}
     return PLACEHOLDER_RE.sub(
-        lambda m: render_literal(typed[m.group(1)], properties[m.group(1)]["type"]),
+        lambda m: render_literal(typed[m.group(1)], properties[m.group(1)]["type"], dialect=dialect),
         sql_template,
     )

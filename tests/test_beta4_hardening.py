@@ -1,23 +1,20 @@
-"""M06 safe-sql v1.0.0-beta.4 多方言与脱敏实证回归测试。"""
+"""M06 safe-sql 多方言与脱敏实证回归测试。"""
 
 from __future__ import annotations
 
 from tidaltolabs.safe_sql import (
-    SpaceTable,
+    AllowedTableSpec,
     check_query_static,
     summarize_db_error,
     validate_template,
 )
 
 
-def _tbl_dept() -> SpaceTable:
-    return SpaceTable(
-        asset_id=1,
-        asset_code="dept",
-        table_name="dept",
+def _tbl_dept() -> AllowedTableSpec:
+    return AllowedTableSpec(
         schema="dws",
+        table="dept",
         catalog="lakehouse",
-        datasource_code="sr_main",
         blocked_columns=frozenset({"id_card"}),
     )
 
@@ -34,13 +31,10 @@ def test_starrocks_allows_same_name_column_and_alias_without_false_positive() ->
     assert res.ok, f"StarRocks 合法同名列被误杀: {res.problems}"
 
     # PostgreSQL 方言下仍应严格拦截整行引用
-    pg_tbl = SpaceTable(
-        asset_id=2,
-        asset_code="users",
-        table_name="users",
+    pg_tbl = AllowedTableSpec(
         schema="public",
+        table="users",
         catalog="",
-        datasource_code="pg_main",
         blocked_columns=frozenset({"password_hash"}),
     )
     res_pg = check_query_static(
@@ -50,7 +44,7 @@ def test_starrocks_allows_same_name_column_and_alias_without_false_positive() ->
         dialect="postgres",
     )
     assert not res_pg.ok
-    assert any("整行引用" in p for p in res_pg.problems)
+    assert res_pg.error_codes == ["WHOLE_ROW_REFERENCE_FORBIDDEN"]
 
 
 def test_dollar_quote_allows_regex_inside_single_quoted_literal() -> None:
@@ -69,13 +63,10 @@ def test_dollar_quote_allows_regex_inside_single_quoted_literal() -> None:
 
 def test_postgres_catalog_not_forced_to_lakehouse_and_exists_star_allowed() -> None:
     """非三段 Catalog 方言不强塞 lakehouse；EXISTS (SELECT * ...) 放行。"""
-    pg_tbl = SpaceTable(
-        asset_id=2,
-        asset_code="users",
-        table_name="users",
+    pg_tbl = AllowedTableSpec(
         schema="public",
+        table="users",
         catalog="",
-        datasource_code="pg_main",
         blocked_columns=frozenset({"phone"}),
     )
     res = check_query_static(
@@ -94,14 +85,14 @@ def test_postgres_catalog_not_forced_to_lakehouse_and_exists_star_allowed() -> N
         [pg_tbl],
         dialect="postgres",
     )
-    assert not res_bad_cat.ok
+    assert res_bad_cat.error_codes == ["TABLE_NOT_ALLOWED"]
 
-    # #{x?} 提示文案应指引使用 paramsSchema 非 required + default
+    # #{x?} 提示文案应指引使用 paramsSchema 非 required + default 且不含业务术语
     q_probs = validate_template(
         "SELECT id FROM t WHERE a = #{x?}",
         {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
     )
-    assert any("paramsSchema" in p for p in q_probs)
+    assert any("paramsSchema" in p and "固定查询" not in p for p in q_probs)
 
 
 def test_summarize_db_error_preserves_time_and_table_names() -> None:
@@ -143,13 +134,10 @@ def test_b6_rc_schema_whole_row_two_part_explain_and_constants() -> None:
     assert not hasattr(safe_sql_pkg, "DEFAULT_CATALOG")
     assert TOP_KEYS and PROP_KEYS and NAME_RE and FORBIDDEN_VALUE_TOKENS
 
-    pg_users = SpaceTable(
-        asset_id=2,
-        asset_code="users",
-        table_name="users",
+    pg_users = AllowedTableSpec(
         schema="public",
+        table="users",
         catalog="prod_cat",
-        datasource_code="pg_main",
         blocked_columns=frozenset({"password_hash"}),
     )
     empty_schema = {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
@@ -161,10 +149,10 @@ def test_b6_rc_schema_whole_row_two_part_explain_and_constants() -> None:
         [pg_users],
         dialect="postgres",
     )
-    assert not res_whole.ok
-    assert any("整行引用" in p and "public.users" in p for p in res_whole.problems)
+    assert res_whole.error_codes == ["WHOLE_ROW_REFERENCE_FORBIDDEN"]
+    assert any("public.users" in p for p in res_whole.problems)
 
-    # 2. 合法别名列查询不应误杀，且两段式方言 EXPLAIN 不输出 SpaceTable.catalog
+    # 2. 合法别名列查询不应误杀，且两段式方言 EXPLAIN 不输出 AllowedTableSpec.catalog
     res_ok = check_query_static(
         "SELECT u.id FROM public.users u",
         empty_schema,
@@ -175,10 +163,10 @@ def test_b6_rc_schema_whole_row_two_part_explain_and_constants() -> None:
     assert "prod_cat" not in (res_ok.explain_sql or "")
 
     # 3. 跨 catalog 歧义报错包含 catalog
-    cat_a = SpaceTable(10, "orders", "orders", "dws", "cat_a", "sr")
-    cat_b = SpaceTable(11, "orders", "orders", "dws", "cat_b", "sr")
+    cat_a = AllowedTableSpec(schema="dws", table="orders", catalog="cat_a")
+    cat_b = AllowedTableSpec(schema="dws", table="orders", catalog="cat_b")
     res_ambig = check_query_static("SELECT id FROM orders", empty_schema, [cat_a, cat_b], dialect="starrocks")
-    assert not res_ambig.ok
+    assert res_ambig.error_codes == ["AMBIGUOUS_TABLE_REFERENCE"]
     assert any("cat_a.dws.orders" in p and "cat_b.dws.orders" in p for p in res_ambig.problems)
 
     # 4. 转义引号内占位符检测 + render_literal bool/负零边界
@@ -209,7 +197,7 @@ def test_b6_r2_lateral_sandbox_render_literal_and_socket_redaction() -> None:
     from tidaltolabs.safe_sql import render_literal, summarize_db_error
 
     empty_schema = {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
-    users = SpaceTable(1, "users", "users", "public", None, "pg")
+    users = AllowedTableSpec(schema="public", table="users")
 
     attack_sqls = [
         ("postgres", "SELECT a.id, f FROM users a JOIN LATERAL pg_read_file('/etc/passwd') f ON true"),
@@ -242,7 +230,7 @@ def test_b6_r2_lateral_sandbox_render_literal_and_socket_redaction() -> None:
         [users],
         dialect="postgres",
     )
-    assert not bad_lat.ok
+    assert bad_lat.error_codes == ["TABLE_NOT_ALLOWED"]
 
     # render_literal 非有限浮点与未知 ptype
     for bad_float in (float("nan"), float("inf"), float("-inf")):

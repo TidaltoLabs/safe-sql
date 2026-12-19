@@ -1,80 +1,75 @@
-# safe-sql 业务集成指南
+# safe-sql 集成指南
 
-本文档面向基于 `safe-sql` 构建 AI Text-to-SQL、数据门户查询、大表分片导出与 MCP 数据源网关的业务宿主系统。
+本文档面向基于 `tidaltolabs-safe-sql` 构建 Text-to-SQL、数据门户查询、导出网关与 MCP 数据源服务的宿主系统。
 
 ---
 
-## 1. 宿主显式注入 `default_catalog` 规范
+## 1. 纯 SQL 语义表白名单与 `default_catalog` 注入
 
-自 `1.0.0` 正式契约起，`safe-sql` **不再内置任何 `"lakehouse"` 默认 catalog**：
-- `check_query_static(..., default_catalog=None)` 默认不假定三段式表名的默认 catalog。
-- 业务宿主应在自己的服务层显式声明配置或常量：
+自 `[Unreleased]` 加固基线起，`safe-sql` 已移除业务耦合的 `SpaceTable`（`asset_id` / `asset_code` / `datasource_code`）与跨数据源判定：
+- 宿主应在自己的服务层完成多数据源归属检查，然后把同一查询域的表转换为 `AllowedTableSpec`；
+- `check_query_static(..., default_catalog=None)` 默认不假定任何三段式 catalog；
+- SQLite 等无需 schema 的场景可在 `require_schema=False`（默认）且 `schema=None`、无 `eff_cat` 时免补 `AS "table"` 别名；若宿主需要强制全限定名，传 `require_schema=True`。
 
 ```python
-from tidaltolabs.safe_sql import check_query_static as _check_query_static
+from tidaltolabs.safe_sql import AllowedTableSpec, check_query_static
 
-HOST_DEFAULT_CATALOG = "lakehouse"
-
-def check_host_query(sql_template, params_schema, tables, *, default_catalog=HOST_DEFAULT_CATALOG):
-    return _check_query_static(
-        sql_template,
-        params_schema,
-        tables,
-        dialect="starrocks",
-        default_catalog=default_catalog,
+tables = [
+    AllowedTableSpec(
+        schema="public",
+        table="users",
+        columns=frozenset({"id", "name", "dept_id"}),
+        blocked_columns=frozenset({"phone", "id_card"}),
     )
+]
+
+res = check_query_static(
+    "SELECT id, name FROM public.users WHERE id = #{uid}",
+    params_schema,
+    tables,
+    dialect="postgres",
+)
+if not res.ok:
+    # 使用稳定的 res.error_codes 做策略分支，res.problems 做中文提示
+    raise PermissionError(f"{res.error_codes}: {res.problems}")
 ```
 
-- **同源校验**：`check_query_static` 会验证查询引用的全部物理表必须属于同一个 `datasource_code`（若跨数据源混查或表未授权会直接写入 `problems` 并置 `res.ok == False`）。
+---
+
+## 2. 模板占位符与方言布尔字面量
+
+1. **禁止给 `#{param}` 加引号**：`render_template` 会按类型自动转义并加单引号，错写 `'#{name}'` 会被 `validate_template` 拦截。
+2. **禁止在模板中使用 `--` / `/*` / `;` / `\` / 独立 `#` / 美元引号**：防止注释截断、反斜杠逃逸与多语句堆叠。
+3. **透传 `dialect` 控制布尔字面量**：
+   - `postgres` / `postgresql` / `ansi` / `duckdb` / `trino` / `presto` / `snowflake` / `bigquery` 输出 `TRUE` / `FALSE`；
+   - `mysql` / `starrocks` / `sqlite` 或未传 `dialect` 输出 `1` / `0`。
 
 ---
 
-## 2. AI 生成模板与占位符常见陷阱
+## 3. 安全加固防线说明
 
-1. **禁止给 `#{param}` 加引号**：
-   - 错：`"WHERE dt >= '#{start_date}'"`（`render_template` 本身会为 `string`/`date` 产出带单引号的转义字面量 `'2026-01-01'`，加引号会导致 SQL 语法破坏或注入绕过）。
-   - 对：`"WHERE dt >= #{start_date}"`。
-2. **禁止在模板中使用 `--` / `/*` / `;` / `\` / 独立 `#`**：`validate_template` 会立即阻断，防止注释截断与多语句堆叠。
-3. **只读强门禁**：AST 根节点仅允许 `Select` 或 `With` 包裹的单条 `Select`，自动拒绝 `INSERT`/`UPDATE`/`DELETE`/`DROP`/`TRUNCATE`/`ALTER`/`GRANT` 等写与 DDL 操作。
+- **PG/DuckDB 整行复合值拦截**：对声明了非空 `blocked_columns` 或非空 `columns` 的表，严格拦截 1/2/3 段整行引用（如 `SELECT u`、`row_to_json(public.users)`、`main.public.users`），**不再豁免表别名碰撞或 `EXISTS` 子查询内部**。
+- **DuckDB `COLUMNS(...)` 无条件封堵**：覆盖 `COLUMNS('.*')`、`u.COLUMNS('.*')` 与 `schema.table.COLUMNS('.*')`，触发 `DYNAMIC_COLUMN_PROJECTION`。
+- **全 AST 高危函数封堵**：覆盖 `exp.Anonymous` 与 `ReadCSV`/`ReadParquet`/`ToFile` 等具名节点，可通过 `extra_forbidden_functions` 附加宿主自定义禁用函数；SQLite `GLOB` 运算符（`exp.Glob`）零误杀。
+- **作用域感知列白名单**：支持 CTE、派生子查询、关联子查询外层列引用、`GROUP BY`/`HAVING`/`ORDER BY` 引用投影别名、`UNION ... ORDER BY` 与 `JOIN ... USING (...)`。
 
 ---
 
-## 3. 行级脱敏与导出前置：隐式列提取与自动注入
+## 4. 顶层 `LIMIT` / `FETCH` 剥离与隐式列注入
 
-当业务需要在展示结果或导出 Excel 后做“行级组织脱敏”，但用户或 AI 生成的 `SELECT` 语句只选出了展示列而未选出权限判定列（如 `org_id`）时：
+当宿主需要在导出全量结果时移除预览限流子句：
 
 ```python
-from tidaltolabs.safe_sql import (
-    HiddenColumnSpec,
-    extract_select_physical_columns,
-    inject_hidden_select_columns,
-)
+from tidaltolabs.safe_sql import strip_top_level_limit
 
-# 1. 识别用户查询里原本已经包含了哪些物理列，供脱敏或映射显示名
-phys_cols = extract_select_physical_columns(sql, dialect="starrocks")
-
-# 2. 按需安全注入隐藏权限列（自动避开 blocked_columns 与复杂 JOIN 歧义）
-inj = inject_hidden_select_columns(
-    sql,
-    available_columns=table_columns_set,
-    specs=[
-        HiddenColumnSpec(
-            alias="__mask_org_id",
-            candidate_columns=("org_id", "dept_id"),
-            satisfied_by_names=frozenset({"org_id", "dept_id", "org_code"}),
-        )
-    ],
-    blocked_columns=blocked_cols,
-)
-if inj.skipped_reason is None and inj.injected_aliases:
-    # 执行 inj.sql，并将 __mask_org_id 列交给行级权限脱敏后从导出表头隐藏
-    ...
+# 自动识别 LIMIT / LIMIT a, b / LIMIT M OFFSET N ROW[S] / OFFSET N ROW[S] LIMIT M / FETCH FIRST ...
+export_sql = strip_top_level_limit(exec_sql, dialect="postgres", preserve_semicolon=True)
 ```
 
-**安全跳过机制（`inj.skipped_reason != None`）**：遇到顶层聚合（`GROUP BY`/聚合函数）、顶层 `DISTINCT`、`UNION`、多表 `JOIN` 且无法确定唯一驱动表限定符、`SELECT *` 等情况时，`inject_hidden_select_columns` 会原样保留原 SQL 并给出明确 `skipped_reason`，不会破坏原查询语义。
+需要无感注入隐藏权限判定列时，继续使用 `extract_select_physical_columns()` 与 `inject_hidden_select_columns()`；遇到外层聚合、`DISTINCT`、`UNION`、不安全 `JOIN`、`SELECT *` 或 `COLUMNS(...)` 时会无损回退原 SQL 并给出 `skipped_reason`。
 
 ---
 
-## 4. 数据库异常堆栈安全回显
+## 5. 数据库异常堆栈安全回显
 
-任何连接失败（`CONNECTION_ERROR_CODES`）或权限失败（`ACCESS_ERROR_CODES`）或带内网 IP/端口/主机路径的驱动异常，在透传给 LLM 或 SSE 前端前务必经过 `summarize_db_error(exc)` 清洗，防止内网拓扑与账号信息泄漏给终端用户或上下文窗口。
+任何连接失败（`CONNECTION_ERROR_CODES`）、权限失败（`ACCESS_ERROR_CODES`）、PG `sqlstate`/`pgcode` 或包含内网 IP/端口/主机路径/Socket 路径的异常，透传前端或日志前务必经过 `summarize_db_error(exc)` 脱敏。

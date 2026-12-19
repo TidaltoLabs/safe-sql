@@ -1,12 +1,16 @@
 """tidaltolabs-safe-sql 公开 API 导出入口。"""
 
 from .ast_guard import (
+    FORBIDDEN_FUNCTION_PREFIXES,
+    FORBIDDEN_FUNCTIONS,
+    AllowedTableSpec,
     HiddenColumnInjectionResult,
     HiddenColumnSpec,
     QueryStaticResult,
-    SpaceTable,
+    StaticCheckIssue,
     check_query_static,
     extract_select_physical_columns,
+    forbidden_function_calls,
     inject_hidden_select_columns,
     parse_single_sql,
     selects_star,
@@ -20,10 +24,9 @@ from .contracts import (
     summarize_db_error,
 )
 from .limit_strip import (
-    ExportLimitResult,
     TopLevelLimitScan,
     scan_top_level_order_and_limit,
-    strip_or_preserve_export_limit,
+    strip_top_level_limit,
     strip_trailing_sql_comments,
 )
 from .schema import (
@@ -62,11 +65,13 @@ __version__ = "1.0.0"
 
 __all__ = [
     "ACCESS_ERROR_CODES",
+    "AllowedTableSpec",
     "CONNECTION_ERROR_CODES",
     "DEFAULT_MAX_LENGTH",
-    "ExportLimitResult",
     "FLOAT_ABS_MAX",
     "FLOAT_ABS_MIN",
+    "FORBIDDEN_FUNCTIONS",
+    "FORBIDDEN_FUNCTION_PREFIXES",
     "FORBIDDEN_TEMPLATE_TOKENS",
     "FORBIDDEN_VALUE_TOKENS",
     "HiddenColumnInjectionResult",
@@ -83,7 +88,7 @@ __all__ = [
     "PLACEHOLDER_RE",
     "PROP_KEYS",
     "QueryStaticResult",
-    "SpaceTable",
+    "StaticCheckIssue",
     "TOP_KEYS",
     "TopLevelLimitScan",
     "__version__",
@@ -94,6 +99,7 @@ __all__ = [
     "coerce_params",
     "extract_select_physical_columns",
     "find_quoted_placeholders",
+    "forbidden_function_calls",
     "inject_hidden_select_columns",
     "load_golden_cases",
     "parse_single_sql",
@@ -102,7 +108,7 @@ __all__ = [
     "render_template",
     "scan_top_level_order_and_limit",
     "selects_star",
-    "strip_or_preserve_export_limit",
+    "strip_top_level_limit",
     "strip_trailing_sql_comments",
     "summarize_db_error",
     "table_references",

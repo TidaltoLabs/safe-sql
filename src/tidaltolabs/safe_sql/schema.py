@@ -1,4 +1,4 @@
-"""参数化 SQL 固定查询的受限 JSON Schema 校验与强类型参数解析。
+"""参数化 SQL 模板的受限 JSON Schema 校验与强类型参数解析。
 
 遵循零外部强依赖设计：仅使用 Python 标准库校验受限白名单 JSON Schema、
 强制 `additionalProperties=false`、可选参数 `default` 约束与严格标量类型检查。
@@ -51,7 +51,7 @@ def _is_number(value: Any, ptype: str) -> bool:
 
 
 def pick_example_value(prop: dict[str, Any]) -> Any:
-    """提取参数试运行示例值：优先 example → default → enum 首项 → minimum；均无时返回 None。"""
+    """提取参数静态示例值：优先 example → default → enum 首项 → minimum；均无时返回 None。"""
     raw = _pick_example_sentinel(prop)
     return None if raw is _NO_EXAMPLE else raw
 
@@ -154,7 +154,7 @@ def _check_property(name: str, prop: Any, require_example: bool) -> list[str]:
 
     description = prop.get("description")
     if not isinstance(description, str) or not description.strip():
-        problems.append(f"{where} 必须有 description（说明含义与取值，供大模型阅读）")
+        problems.append(f"{where} 必须有 description（说明参数含义与取值范围）")
     elif len(description) > MAX_DESCRIPTION_LENGTH:
         problems.append(f"{where} 的 description 不能超过 {MAX_DESCRIPTION_LENGTH} 个字符")
 
@@ -223,7 +223,7 @@ def _check_property(name: str, prop: Any, require_example: bool) -> list[str]:
             problems.append(f"{where} 的 example 无效：{e}")
     elif require_example and _pick_example_sentinel(prop) is _NO_EXAMPLE:
         problems.append(
-            f"{where} 无法得到示例值：请提供 example，或 enum，或（数值类型）minimum，否则无法试运行"
+            f"{where} 无法得到示例值：请提供 example、default、enum，或（数值类型）minimum"
         )
     return problems
 

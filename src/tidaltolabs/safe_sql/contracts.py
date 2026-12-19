@@ -31,6 +31,7 @@ def summarize_db_error(
     *,
     connection_msg: str = "数据源连接失败，请联系管理员检查数据源状态",
     access_msg: str = "数据源账号没有权限执行该查询，请联系管理员",
+    redacted_placeholder: str = "<内部地址>",
 ) -> str:
     """对数据库异常生成脱敏摘要：屏蔽连接/权限详情与内网主机地址，保留 SQL 语法首行报错。"""
     orig = getattr(exc, "orig", None) or exc
@@ -48,7 +49,7 @@ def summarize_db_error(
             return access_msg
     raw = str(orig).strip()
     line = raw.splitlines()[0] if raw else type(exc).__name__
-    return _ADDR_RE.sub("<内部地址>", line)[:300]
+    return _ADDR_RE.sub(redacted_placeholder, line)[:300]
 
 
 def load_golden_cases() -> list[dict[str, Any]]:

@@ -201,3 +201,23 @@ def test_inject_hidden_select_columns_guards_blocked_and_subquery_and_fail_safe(
     )
     assert res_order_agg.skipped_reason == "HAS_AGG_OR_WINDOW"
     assert res_order_agg.sql == "SELECT name FROM emp ORDER BY COUNT(*)"
+
+    # 7. DuckDB COLUMNS(...) 在外层投影触发 SELECTS_STAR 回退；子查询内 COLUMNS(...) 不穿透外层判定
+    assert extract_select_physical_columns("SELECT u.COLUMNS('.*') FROM emp u", dialect="duckdb") == [""]
+    res_dyn = inject_hidden_select_columns(
+        "SELECT u.COLUMNS('.*') FROM emp u",
+        available_columns=("name", "public_id"),
+        specs=specs,
+        dialect="duckdb",
+    )
+    assert res_dyn.skipped_reason == "SELECTS_STAR"
+    assert res_dyn.sql == "SELECT u.COLUMNS('.*') FROM emp u"
+
+    res_sub_dyn = inject_hidden_select_columns(
+        "SELECT emp_name, (SELECT COLUMNS('.*') FROM dept LIMIT 1) AS x FROM emp",
+        available_columns=("emp_name", "public_id", "org_code"),
+        specs=specs,
+        dialect="duckdb",
+    )
+    assert res_sub_dyn.skipped_reason is None
+    assert res_sub_dyn.injected_aliases == ("_hidden_uid", "_hidden_org")

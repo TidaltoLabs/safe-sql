@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### 破坏性变更
+- **AST 表模型去宿主化**：移除 `SpaceTable` 与跨数据源校验（`asset_id`、`asset_code`、`datasource_code`），重构为纯 SQL 语义的 `AllowedTableSpec`（`schema`、`table`、`columns`、`blocked_columns`、`catalog` 与 `qualified_name`）；`QueryStaticResult` 移除 `datasource_code`/`asset_ids`，新增 `issues: list[StaticCheckIssue]`、`referenced_tables: list[AllowedTableSpec]` 与 `error_codes` 属性。
+- **剥离 BI 中文意图正则**：移除 `ExportLimitResult` 与 `strip_or_preserve_export_limit()`，替换为通用词法工具 `strip_top_level_limit(sql, *, dialect="ansi", preserve_semicolon=True, scan=None)`；`TopLevelLimitScan` 新增 `clause_kind: Literal["limit", "fetch"] | None = None`。
+- **`limit_strip` 默认方言切换为 `ansi`**：默认关闭单引号 `\` 转义与 `#` 行注释（修复 `'C:\'` 失步并避免误吞 PostgreSQL `#>>`）；仅对独立 `E'...'`/`e'...'` 启用反斜杠转义，仅在 `mysql`/`starrocks`/`doris` 开启默认 `\` 转义与 `#` 行注释。
+- **公开导出调整**：`__all__` 更新为 51 个符号（移除 `SpaceTable`、`ExportLimitResult`、`strip_or_preserve_export_limit`，新增 `AllowedTableSpec`、`FORBIDDEN_FUNCTIONS`、`FORBIDDEN_FUNCTION_PREFIXES`、`StaticCheckIssue`、`forbidden_function_calls`、`strip_top_level_limit`）。
+
+### 安全加固与新增
+- **封堵 3 处实证 AST 绕过**：
+  1. PostgreSQL / DuckDB 下移除整行引用检查的 `explicit_aliases` 豁免条件，对声明非空 `blocked_columns` 或非空 `columns` 的表一律拦截 1/2/3 段整行引用（不加 `not col.db` 限制，`EXISTS` 子查询内同样不豁免）；
+  2. 新增 `_has_dynamic_columns()` 全面封堵 DuckDB `COLUMNS(...)`（覆盖裸调用、`u.COLUMNS(...)` 与 `schema.table.COLUMNS(...)`），接入 `selects_star()`、`_is_star_projection()`（浅遍历不穿透子查询）及 `check_query_static()`（无条件阻断 `DYNAMIC_COLUMN_PROJECTION`）；
+  3. 公开 `FORBIDDEN_FUNCTION_PREFIXES`、`FORBIDDEN_FUNCTIONS` 与 `forbidden_function_calls()`，全 AST 拦截 `exp.Anonymous` 与 `ReadCSV`/`ReadParquet`/`ToFile` 等具名高危函数（SQLite `GLOB` 运算符零误杀），并支持 `extra_forbidden_functions`。
+- **作用域感知列白名单**：实现 `AllowedTableSpec.columns` 校验（覆盖 CTE 与派生表输出列名推导防混查绕过、4 段 `catalog.schema.table.col` 精确分桶防跨 catalog 碰撞、关联子查询外层列、`GROUP BY`/`HAVING`/`ORDER BY` 别名、`UNION ... ORDER BY` 与 `JOIN ... USING (...)`）。
+- **方言规范化与管理语句拦截**：`_normalize_sqlglot_dialect` 映射 `postgresql` -> `postgres`、`ansi`/空串 -> `None`；扩展 `Copy`/`LoadData`/`Pragma`/`Attach`/`Detach`/`Grant`/`Revoke`/`TruncateTable` 节点拦截；兼容 SQLite `schema=None` 免插多余 `AS "table"` 别名并支持 `require_schema=True`；`summarize_db_error()` 新增可选 `redacted_placeholder` 参数。
+- **字面量渲染与文案中性化**：`render_literal()` / `render_template()` 强化类型/范围/有限性与 `check_string_chars()` 校验，新增 `dialect` 关键字参数以支持 `TRUE`/`FALSE` 布尔渲染；`check_query_static()` 自动透传 `dialect`；中性化 `schema.py`、`template.py` 与 `ast_guard.py` 中全部业务耦合错误文案并绑定稳定错误码。
+- **`limit_strip` 扫描器修复**：支持 `OFFSET N ROW[S] LIMIT M`、`LIMIT M OFFSET N ROW[S]` 与 `FETCH FIRST/NEXT [(N)|N] ROW[S] ONLY|WITH TIES`；行注释同时识别独立 `\r`/`\n`；按方言控制反引号引号、美元引号与 PG/DuckDB 嵌套块注释；修复列名 `limit` 遮挡后续 `OFFSET ... FETCH ...` 的状态机缺陷；`strip_top_level_limit()` 使用未 `.strip()` 原串按 `limit_start` 切片并清理残留尾部注释。
+- **测试体系增强**：迁移既有测试，新增安全加固回归（`test_m29_security_hardening.py`）、`hypothesis` 属性模糊测试（`test_property_fuzz.py`）与真实 `sqlite3` / `duckdb` 引擎端到端测试（`test_e2e_engines.py`）。
+
 ## [1.0.0] - 2026-12-19
 
 - **正式版 GA 发布**：基于 `v1.0.0-rc.3` 稳定基线正式升版至 `1.0.0`（PyPI `1.0.0`），全 8 仓锁步对齐。
