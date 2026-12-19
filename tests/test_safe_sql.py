@@ -434,11 +434,11 @@ def test_m01_safe_sql_adversarial_hardening() -> None:
 
 
 def test_find_quoted_placeholders_and_clean_exports() -> None:
-    """验证 find_quoted_placeholders 公开导出与词法转义兼容，且 __all__ 恰好 51 个符号且无下划线私有符号。"""
+    """验证 find_quoted_placeholders 公开导出与词法转义兼容，且 __all__ 恰好 54 个符号且无下划线私有符号。"""
     import tidaltolabs.safe_sql as pkg
 
     assert pkg.__version__ == "1.1.0rc1"
-    assert len(pkg.__all__) == 51
+    assert len(pkg.__all__) == 54
     assert all(not name.startswith("_") or name == "__version__" for name in pkg.__all__)
     assert "find_quoted_placeholders" in pkg.__all__
     assert "AllowedTableSpec" in pkg.__all__
@@ -446,6 +446,9 @@ def test_find_quoted_placeholders_and_clean_exports() -> None:
     assert "FORBIDDEN_FUNCTIONS" in pkg.__all__
     assert "FORBIDDEN_FUNCTION_PREFIXES" in pkg.__all__
     assert "forbidden_function_calls" in pkg.__all__
+    assert "forbidden_system_variables" in pkg.__all__
+    assert "iter_sql_tokens" in pkg.__all__
+    assert "SqlToken" in pkg.__all__
     assert "strip_top_level_limit" in pkg.__all__
     assert not hasattr(pkg, "SpaceTable")
     assert not hasattr(pkg, "ExportLimitResult")

@@ -21,6 +21,14 @@ All notable changes to this project will be documented in this file.
 - **`limit_strip` 扫描器修复**：支持 `OFFSET N ROW[S] LIMIT M`、`LIMIT M OFFSET N ROW[S]` 与 `FETCH FIRST/NEXT [(N)|N] ROW[S] ONLY|WITH TIES`；行注释同时识别独立 `\r`/`\n`；按方言控制反引号引号、美元引号与 PG/DuckDB 嵌套块注释；修复列名 `limit` 遮挡后续 `OFFSET ... FETCH ...` 的状态机缺陷；`strip_top_level_limit()` 使用未 `.strip()` 原串按 `limit_start` 切片并清理残留尾部注释。
 - **测试体系增强**：迁移既有测试，新增安全加固回归（`test_m29_security_hardening.py`）、`hypothesis` 属性模糊测试（`test_property_fuzz.py`）与真实 `sqlite3` / `duckdb` 引擎端到端测试（`test_e2e_engines.py`）。
 
+### M34c 架构重构与纵深加固（同版本 `1.1.0rc1` 增量）
+- **新增统一零依赖词法扫描器 `lexer.py`**：公开导出 `SqlToken` 与 `iter_sql_tokens(sql, *, dialect="ansi", ...)`，精确处理单/双/反引号、方括号标识符（SQLite/T-SQL 启用，避免误吞 PG 数组下标）、PostgreSQL 美元引号（`$$`/`$tag$`/`$中$`，仅在 `postgres`/`postgresql`/`duckdb`/`snowflake` 开启，`ansi` 默认关闭以免误吞 `$a + $b$`）、行注释（`--`/`#`，识别 `\r`/`\n`/`\r\n`）、嵌套块注释（`/* /* ... */ */`）、反斜杠/双写转义与无损偏移切分；使用 `iter_sql_tokens` 重写 `limit_strip.py`（消除 3 遍循环）与 `template.py`（消除 2 遍引号循环并移除死别名 `_quoted_placeholders`）。
+- **拆解 `ast_guard.py`（1,512 LOC → 模块全量 `< 600 LOC`）**：拆分为 `_ast_utils.py`、`forbidden_functions.py`、`column_scope.py`、`projection_rewrite.py` 与门面 `ast_guard.py`（保持原有公开导出 100% 兼容，新增公开 `forbidden_system_variables`、`iter_sql_tokens`、`SqlToken`，`__all__` 更新为 54 项）。
+- **MySQL 系统变量读写拦截**：`forbidden_functions.py` 新增 `forbidden_system_variables()` 并在 `check_query_static()` 中阻断 `exp.SessionParameter`（覆盖 `@@datadir`、`@@version`、`@@global.*`、`@@session.*`、`@@local.*`、`@@persist.*` 等，错误码 `SYSTEM_VARIABLE_FORBIDDEN`），且在 `dml_node_types()` 补充 `Set`；PG 全文检索操作符 `@@`、字符串字面量与引号别名零误杀。
+- **重复表别名静态 fail-closed（封堵 M29 P2）**：`column_scope.py` 合并重复 CTE 查找与表源解析函数，在 `analyze_column_scope()` 中静态阻断同 `SELECT` 重复显式别名、物理表与 CTE/派生表撞名、同表无别名重复引用及模糊裸表名引用（错误码 `DUPLICATE_TABLE_ALIAS`），同时在 `_check_qualified_sources_allow()` 对多源混桶执行 fail-closed 防御；关联子查询外层遮蔽与不同别名自连接零误杀。
+- **投影改写精简与保留**：`projection_rewrite.py` 合并重复浅 DFS 为 `_iter_shallow_nodes()`，保留仓外推荐契约 `extract_select_physical_columns` / `HiddenColumnSpec` / `HiddenColumnInjectionResult` / `inject_hidden_select_columns`。
+- **增量测试**：新增 `tests/test_m34c_lexer_and_hardening.py`（多方言词法、MySQL 系统变量、重复别名 fail-closed 与 Hypothesis 对抗属性测试），并同步更新 `test_infra_postgres.py` 中的 M29 P2 断言。
+
 ## [1.0.0] - 2026-12-19
 
 - **正式版 GA 发布**：基于 `v1.0.0-rc.3` 稳定基线正式升版至 `1.0.0`（PyPI `1.0.0`），全 8 仓锁步对齐。

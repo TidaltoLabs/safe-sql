@@ -361,11 +361,11 @@ def test_pg_infra_m29_p2_duplicate_alias_rejected() -> None:
         )
         dup_alias_sql = f"SELECT u.ssn FROM {schema}.users u JOIN (SELECT 1 AS ssn) u ON true"
 
-        # 记录已知 P2 行为：仅声明 columns 白名单（无 blocked_columns）时静态层因同名别名混合派生表放行
+        # M34c 加固后：仅声明 columns 白名单时，静态层对重复别名与多源混桶双重 fail-closed 拦截
         static_wl = check_query_static(dup_alias_sql, EMPTY_SCHEMA, [users_wl_only], dialect="postgres")
-        assert static_wl.ok is True
+        assert static_wl.error_codes == ["DUPLICATE_TABLE_ALIAS", "COLUMN_NOT_ALLOWED"]
 
-        # 但真实 PG 16 执行时必然以 SQLSTATE 42712（DuplicateAliasError）拒收，无任何数据泄露风险
+        # 真实 PG 16 执行时同样以 SQLSTATE 42712（DuplicateAliasError）拒收，纵深防御一致
         with pytest.raises(Exception) as exc_info:
             await conn.fetch(dup_alias_sql)
         exc = exc_info.value
@@ -381,12 +381,14 @@ def test_pg_infra_m29_p2_duplicate_alias_rejected() -> None:
             columns=frozenset({"id", "name"}),
             blocked_columns=frozenset({"ssn"}),
         )
-        assert "BLOCKED_COLUMN" in check_query_static(
+        blocked_codes = check_query_static(
             dup_alias_sql,
             EMPTY_SCHEMA,
             [users_with_blocked],
             dialect="postgres",
         ).error_codes
+        assert "BLOCKED_COLUMN" in blocked_codes
+        assert "DUPLICATE_TABLE_ALIAS" in blocked_codes
 
         distinct_alias_sql = f"SELECT u.ssn FROM {schema}.users u JOIN (SELECT 1 AS id) d ON u.id = d.id"
         assert check_query_static(

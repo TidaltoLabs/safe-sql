@@ -1,10 +1,15 @@
-"""SQL 顶层 LIMIT / FETCH / ORDER BY 方言感知词法扫描与安全剥离工具（零可选 AST 依赖）。"""
+"""SQL 顶层 LIMIT / FETCH / ORDER BY 方言感知词法扫描与安全剥离工具（零可选 AST 依赖）。
+
+底层统一复用 `lexer.iter_sql_tokens`，消除重复的引号/注释扫描循环。
+"""
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
 from typing import Literal
+
+from .lexer import iter_sql_tokens
 
 _TAIL_LIMIT_RE = re.compile(
     r"^(?:(?P<off>\d+)\s*,\s*(?P<cnt1>\d+)"
@@ -18,21 +23,8 @@ _TAIL_FETCH_RE = re.compile(
     re.IGNORECASE,
 )
 
-# 仅在 MySQL / StarRocks / Doris 家族默认开启单引号反斜杠转义与 `#` 行注释
-_BACKSLASH_ESCAPE_DIALECTS: frozenset[str] = frozenset({"mysql", "starrocks", "doris"})
-_HASH_COMMENT_DIALECTS: frozenset[str] = frozenset({"mysql", "starrocks", "doris"})
-# 支持 PG 风格独立 `E'...'` / `e'...'` 转义字符串字面量的方言
-_PG_ESCAPE_STRING_DIALECTS: frozenset[str] = frozenset({"postgres", "postgresql", "ansi", "duckdb"})
-# 使用反引号作为标识符引号的方言（PG / ANSI 不将反引号视为引号）
-_BACKTICK_QUOTE_DIALECTS: frozenset[str] = frozenset(
-    {"mysql", "starrocks", "doris", "bigquery", "spark", "hive", "databricks", "sqlite", "duckdb"}
-)
-# 支持美元引号定界符 `$$...$$` / `$tag$...$tag$` 的方言（MySQL 等不启用）
-_DOLLAR_QUOTE_DIALECTS: frozenset[str] = frozenset(
-    {"postgres", "postgresql", "duckdb", "snowflake", "ansi"}
-)
-# 支持嵌套 `/* /* ... */ ... */` 块注释的方言
-_NESTED_BLOCK_COMMENT_DIALECTS: frozenset[str] = frozenset({"postgres", "postgresql", "duckdb"})
+_IGNORED_KINDS: frozenset[str] = frozenset({"whitespace", "line_comment", "block_comment"})
+_COMMENT_KINDS: frozenset[str] = frozenset({"line_comment", "block_comment"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,246 +40,20 @@ class TopLevelLimitScan:
     clause_kind: Literal["limit", "fetch"] | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class _DialectLexFlags:
-    """单个 SQL 方言的词法特性开关集合。"""
-
-    backslash_escape: bool
-    hash_comment: bool
-    pg_escape_string: bool
-    backtick_quote: bool
-    dollar_quote: bool
-    nested_block_comment: bool
-
-
-def _dialect_flags(dialect: str) -> _DialectLexFlags:
-    """根据 SQL 方言返回词法特性开关集合。"""
-    eff = (dialect or "ansi").strip().lower()
-    return _DialectLexFlags(
-        backslash_escape=eff in _BACKSLASH_ESCAPE_DIALECTS,
-        hash_comment=eff in _HASH_COMMENT_DIALECTS,
-        pg_escape_string=eff in _PG_ESCAPE_STRING_DIALECTS,
-        backtick_quote=eff in _BACKTICK_QUOTE_DIALECTS,
-        dollar_quote=eff in _DOLLAR_QUOTE_DIALECTS,
-        nested_block_comment=eff in _NESTED_BLOCK_COMMENT_DIALECTS,
-    )
-
-
-def _find_line_comment_end(text: str, start: int) -> int:
-    """定位单行注释结尾位置（同时识别独立 `\\r`、`\\n` 与 `\\r\\n`）。"""
-    n = len(text)
-    pos = start
-    while pos < n:
-        ch = text[pos]
-        if ch == "\n":
-            return pos + 1
-        if ch == "\r":
-            return pos + 2 if pos + 1 < n and text[pos + 1] == "\n" else pos + 1
-        pos += 1
-    return n
-
-
-def _skip_block_comment(text: str, start: int, *, nested: bool) -> int:
-    """跳过 `/* ... */` 块注释；`nested=True` 时支持 PG/DuckDB 嵌套块注释深度计数。"""
-    n = len(text)
-    if not nested:
-        end = text.find("*/", start + 2)
-        return n if end < 0 else end + 2
-    depth = 1
-    pos = start + 2
-    while pos < n and depth > 0:
-        ch = text[pos]
-        nxt = text[pos + 1] if pos + 1 < n else ""
-        if ch == "/" and nxt == "*":
-            depth += 1
-            pos += 2
-            continue
-        if ch == "*" and nxt == "/":
-            depth -= 1
-            pos += 2
-            continue
-        pos += 1
-    return pos
-
-
-def _is_pg_escape_string_prefix(text: str, quote_pos: int) -> bool:
-    """判断位于 `quote_pos` 的单引号是否紧跟独立 `E` / `e` 前缀（避免误伤 `LIKE'...'`）。"""
-    if quote_pos <= 0 or text[quote_pos - 1] not in ("E", "e"):
-        return False
-    if quote_pos == 1:
-        return True
-    prev = text[quote_pos - 2]
-    return not (prev.isalnum() or prev == "_")
-
-
-def _match_dollar_tag(text: str, pos: int) -> str | None:
-    """识别 PostgreSQL 美元引号定界符（如 `$$` 或 `$tag$`），排除 `$1` 等数字位置参数。"""
-    if pos >= len(text) or text[pos] != "$":
-        return None
-    end = pos + 1
-    if end < len(text) and text[end] == "$":
-        return "$$"
-    if end < len(text) and (text[end].isalpha() or text[end] == "_" or ord(text[end]) >= 0x80):
-        end += 1
-        while end < len(text) and (text[end].isalnum() or text[end] == "_" or ord(text[end]) >= 0x80):
-            end += 1
-        if end < len(text) and text[end] == "$":
-            return text[pos : end + 1]
-    return None
-
-
-def _advance_in_quote(
-    text: str,
-    pos: int,
-    quote: str,
-    *,
-    backslash_escape: bool,
-) -> tuple[str | None, int]:
-    """在当前引号上下文中推进一步（仅当 `backslash_escape=True` 时对单引号跳过 `\\x`）。"""
-    ch = text[pos]
-    nxt = text[pos + 1] if pos + 1 < len(text) else ""
-    if quote == "'" and backslash_escape and ch == "\\" and pos + 1 < len(text):
-        return quote, pos + 2
-    if ch == quote:
-        if nxt == quote:
-            return quote, pos + 2
-        return None, pos + 1
-    return quote, pos + 1
-
-
-def _skip_ws_and_comments(text: str, pos: int, *, flags: _DialectLexFlags) -> int:
-    """从指定位置跳过空白与 `--`（及方言允许时的 `#`）单行注释和 `/* ... */` 块注释。"""
-    n = len(text)
-    i = pos
-    while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if ch.isspace():
-            i += 1
-            continue
-        if (ch == "-" and nxt == "-") or (flags.hash_comment and ch == "#"):
-            i = _find_line_comment_end(text, i + (2 if ch == "-" else 1))
-            continue
-        if ch == "/" and nxt == "*":
-            i = _skip_block_comment(text, i, nested=flags.nested_block_comment)
-            continue
-        break
-    return i
-
-
 def _collapse_comments(text: str, *, dialect: str = "ansi") -> str:
     """方言与引号感知地将注释折叠为单个空格，便于解析含中间注释的 SQL 子句。"""
-    flags = _dialect_flags(dialect)
-    n = len(text)
-    i = 0
-    quote: str | None = None
-    quote_bs = False
-    dollar_tag: str | None = None
-    out: list[str] = []
-
-    while i < n:
-        if dollar_tag is not None:
-            if text.startswith(dollar_tag, i):
-                out.append(dollar_tag)
-                i += len(dollar_tag)
-                dollar_tag = None
-            else:
-                out.append(text[i])
-                i += 1
-            continue
-        if quote is not None:
-            next_quote, next_i = _advance_in_quote(text, i, quote, backslash_escape=quote_bs)
-            out.append(text[i:next_i])
-            quote = next_quote
-            if quote is None:
-                quote_bs = False
-            i = next_i
-            continue
-
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if flags.dollar_quote and ch == "$":
-            tag = _match_dollar_tag(text, i)
-            if tag is not None:
-                dollar_tag = tag
-                out.append(tag)
-                i += len(tag)
-                continue
-        if ch in ("'", '"') or (flags.backtick_quote and ch == "`"):
-            quote = ch
-            quote_bs = ch == "'" and (
-                flags.backslash_escape or (flags.pg_escape_string and _is_pg_escape_string_prefix(text, i))
-            )
-            out.append(ch)
-            i += 1
-            continue
-        if (ch == "-" and nxt == "-") or (flags.hash_comment and ch == "#"):
-            out.append(" ")
-            i = _find_line_comment_end(text, i + (2 if ch == "-" else 1))
-            continue
-        if ch == "/" and nxt == "*":
-            out.append(" ")
-            i = _skip_block_comment(text, i, nested=flags.nested_block_comment)
-            continue
-        out.append(ch)
-        i += 1
-
-    return "".join(out)
+    return "".join(
+        " " if tok.kind in _COMMENT_KINDS else tok.text
+        for tok in iter_sql_tokens(text, dialect=dialect)
+    )
 
 
 def strip_trailing_sql_comments(text: str, *, dialect: str = "ansi") -> str:
     """方言与引号感知地剥离 SQL 片段末尾的 `-- ...`、`/* ... */`（及方言允许时的 `# ...`）注释与空白。"""
-    flags = _dialect_flags(dialect)
-    n = len(text)
-    i = 0
-    quote: str | None = None
-    quote_bs = False
-    dollar_tag: str | None = None
     last_code_end = 0
-
-    while i < n:
-        if dollar_tag is not None:
-            if text.startswith(dollar_tag, i):
-                i += len(dollar_tag)
-                dollar_tag = None
-            else:
-                i += 1
-            last_code_end = i
-            continue
-        if quote is not None:
-            quote, i = _advance_in_quote(text, i, quote, backslash_escape=quote_bs)
-            if quote is None:
-                quote_bs = False
-            last_code_end = i
-            continue
-
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if flags.dollar_quote and ch == "$":
-            tag = _match_dollar_tag(text, i)
-            if tag is not None:
-                dollar_tag = tag
-                i += len(tag)
-                last_code_end = i
-                continue
-        if ch in ("'", '"') or (flags.backtick_quote and ch == "`"):
-            quote = ch
-            quote_bs = ch == "'" and (
-                flags.backslash_escape or (flags.pg_escape_string and _is_pg_escape_string_prefix(text, i))
-            )
-            i += 1
-            last_code_end = i
-            continue
-        if (ch == "-" and nxt == "-") or (flags.hash_comment and ch == "#"):
-            i = _find_line_comment_end(text, i + (2 if ch == "-" else 1))
-            continue
-        if ch == "/" and nxt == "*":
-            i = _skip_block_comment(text, i, nested=flags.nested_block_comment)
-            continue
-        if not ch.isspace():
-            last_code_end = i + 1
-        i += 1
-
+    for tok in iter_sql_tokens(text, dialect=dialect):
+        if tok.kind not in _IGNORED_KINDS:
+            last_code_end = tok.end
     return text[:last_code_end]
 
 
@@ -295,100 +61,64 @@ def scan_top_level_order_and_limit(sql: str, *, dialect: str = "ansi") -> TopLev
     """单趟扫描括号深度 `depth == 0` 的顶层 SQL，识别外层 `ORDER BY` 与尾部 `LIMIT` / `FETCH`。
 
     方言感知引号/注释规则：
-    - 默认 `dialect="ansi"` 关闭单引号 `\\` 转义、`#` 行注释与反引号引号，仅对独立 `E'...'`/`e'...'`
-      启用反斜杠转义；启用美元引号；
+    - 默认 `dialect="ansi"` 关闭单引号 `\\` 转义、`#` 行注释、反引号与美元引号，仅对独立 `E'...'`/`e'...'`
+      启用反斜杠转义；
     - `mysql` / `starrocks` / `doris` 开启单引号 `\\` 默认转义、`#` 行注释与反引号引号，不启用美元引号；
     - `postgres` / `postgresql` / `duckdb` 支持嵌套 `/* /* ... */ */` 块注释与美元引号；
     - 遇顶层 `UNION` / `INTERSECT` / `EXCEPT` 时重置前段语句的外层 `ORDER BY`/`OFFSET`/`LIMIT`/`FETCH` 状态。
     """
-    flags = _dialect_flags(dialect)
-    n = len(sql)
-    i = 0
     depth = 0
-    quote: str | None = None
-    quote_bs = False
-    dollar_tag: str | None = None
     last_order_by = False
+    expect_order_by_kw = False
     cur_offset_kw: int | None = None
     cur_offset_body_start: int | None = None
     # 快照元组：(clause_kind, kw_start, body_start, paired_offset_kw, paired_offset_body_start)
     last_clause: tuple[Literal["limit", "fetch"], int, int, int | None, int | None] | None = None
 
-    while i < n:
-        if dollar_tag is not None:
-            if sql.startswith(dollar_tag, i):
-                i += len(dollar_tag)
-                dollar_tag = None
-            else:
-                i += 1
+    for tok in iter_sql_tokens(sql, dialect=dialect):
+        if tok.kind in _IGNORED_KINDS:
             continue
-        if quote is not None:
-            quote, i = _advance_in_quote(sql, i, quote, backslash_escape=quote_bs)
-            if quote is None:
-                quote_bs = False
-            continue
-
-        ch = sql[i]
-        nxt = sql[i + 1] if i + 1 < n else ""
-        if flags.dollar_quote and ch == "$":
-            tag = _match_dollar_tag(sql, i)
-            if tag is not None:
-                dollar_tag = tag
-                i += len(tag)
-                continue
-        if ch in ("'", '"') or (flags.backtick_quote and ch == "`"):
-            quote = ch
-            quote_bs = ch == "'" and (
-                flags.backslash_escape or (flags.pg_escape_string and _is_pg_escape_string_prefix(sql, i))
-            )
-            i += 1
-            continue
-        if (ch == "-" and nxt == "-") or (flags.hash_comment and ch == "#"):
-            i = _find_line_comment_end(sql, i + (2 if ch == "-" else 1))
-            continue
-        if ch == "/" and nxt == "*":
-            i = _skip_block_comment(sql, i, nested=flags.nested_block_comment)
-            continue
-        if ch == "(":
+        if tok.kind == "lparen":
+            expect_order_by_kw = False
             depth += 1
-            i += 1
             continue
-        if ch == ")":
+        if tok.kind == "rparen":
+            expect_order_by_kw = False
             depth = max(0, depth - 1)
-            i += 1
+            continue
+        if depth != 0:
             continue
 
-        if depth == 0 and (ch.isalpha() or ch == "_"):
-            j = i + 1
-            while j < n and (sql[j].isalnum() or sql[j] == "_"):
-                j += 1
-            word = sql[i:j].upper()
-            if word in ("UNION", "INTERSECT", "EXCEPT"):
-                last_order_by = False
-                cur_offset_kw = None
-                cur_offset_body_start = None
-                last_clause = None
-            elif word == "ORDER":
-                by_start = _skip_ws_and_comments(sql, j, flags=flags)
-                if sql[by_start : by_start + 2].upper() == "BY" and (
-                    by_start + 2 >= n or not (sql[by_start + 2].isalnum() or sql[by_start + 2] == "_")
-                ):
-                    last_order_by = True
-            elif word == "OFFSET":
-                # 无条件刷新当前 OFFSET 位置，避免前序列名 `limit` 遮挡后续 `OFFSET ... FETCH ...`
-                cur_offset_kw = i
-                cur_offset_body_start = j
-            elif word == "LIMIT":
-                last_clause = ("limit", i, j, cur_offset_kw, cur_offset_body_start)
-                cur_offset_kw = None
-                cur_offset_body_start = None
-            elif word == "FETCH":
-                last_clause = ("fetch", i, j, cur_offset_kw, cur_offset_body_start)
-                cur_offset_kw = None
-                cur_offset_body_start = None
-            i = j
+        if tok.kind != "word":
+            expect_order_by_kw = False
             continue
-        i += 1
+
+        word = tok.text.upper()
+        if expect_order_by_kw:
+            expect_order_by_kw = False
+            if word == "BY":
+                last_order_by = True
+                continue
+
+        if word in ("UNION", "INTERSECT", "EXCEPT"):
+            last_order_by = False
+            cur_offset_kw = None
+            cur_offset_body_start = None
+            last_clause = None
+        elif word == "ORDER":
+            expect_order_by_kw = True
+        elif word == "OFFSET":
+            # 无条件刷新当前 OFFSET 位置，避免前序列名 `limit` 遮挡后续 `OFFSET ... FETCH ...`
+            cur_offset_kw = tok.start
+            cur_offset_body_start = tok.end
+        elif word == "LIMIT":
+            last_clause = ("limit", tok.start, tok.end, cur_offset_kw, cur_offset_body_start)
+            cur_offset_kw = None
+            cur_offset_body_start = None
+        elif word == "FETCH":
+            last_clause = ("fetch", tok.start, tok.end, cur_offset_kw, cur_offset_body_start)
+            cur_offset_kw = None
+            cur_offset_body_start = None
 
     if last_clause is None:
         return TopLevelLimitScan(

@@ -11,6 +11,7 @@ from .ast_guard import (
     check_query_static,
     extract_select_physical_columns,
     forbidden_function_calls,
+    forbidden_system_variables,
     inject_hidden_select_columns,
     parse_single_sql,
     selects_star,
@@ -22,6 +23,10 @@ from .contracts import (
     CONNECTION_ERROR_CODES,
     load_golden_cases,
     summarize_db_error,
+)
+from .lexer import (
+    SqlToken,
+    iter_sql_tokens,
 )
 from .limit_strip import (
     TopLevelLimitScan,
@@ -88,6 +93,7 @@ __all__ = [
     "PLACEHOLDER_RE",
     "PROP_KEYS",
     "QueryStaticResult",
+    "SqlToken",
     "StaticCheckIssue",
     "TOP_KEYS",
     "TopLevelLimitScan",
@@ -100,7 +106,9 @@ __all__ = [
     "extract_select_physical_columns",
     "find_quoted_placeholders",
     "forbidden_function_calls",
+    "forbidden_system_variables",
     "inject_hidden_select_columns",
+    "iter_sql_tokens",
     "load_golden_cases",
     "parse_single_sql",
     "pick_example_value",

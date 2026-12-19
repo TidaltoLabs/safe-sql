@@ -25,7 +25,9 @@ def test_strip_trailing_sql_comments_preserves_string_literals_and_dollar_quotes
     assert strip_trailing_sql_comments(s3) == "'it''s -- ok'"
 
     s4 = "$tag$keep -- comment /* and */ ORDER BY LIMIT 1$tag$ -- strip me"
-    assert strip_trailing_sql_comments(s4) == "$tag$keep -- comment /* and */ ORDER BY LIMIT 1$tag$"
+    assert strip_trailing_sql_comments(s4, dialect="postgres") == (
+        "$tag$keep -- comment /* and */ ORDER BY LIMIT 1$tag$"
+    )
 
 
 def test_scan_top_level_order_and_limit_dialects_and_nesting() -> None:

@@ -10,6 +10,7 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from .lexer import iter_sql_tokens
 from .schema import (
     FLOAT_ABS_MAX,
     FLOAT_ABS_MIN,
@@ -43,69 +44,50 @@ FORBIDDEN_TEMPLATE_TOKENS: tuple[tuple[str, str], ...] = (
 )
 
 
+def _iter_template_tokens(text: str) -> Any:
+    """按模板校验语义调用统一词法器（开启单/双引号反斜杠转义、反引号，关闭 `#` 注释与美元引号）。"""
+    return iter_sql_tokens(
+        text,
+        dialect="ansi",
+        backslash_escape=True,
+        double_quote_backslash=True,
+        backtick_quote=True,
+        bracket_ident=False,
+        dollar_quote=False,
+        hash_comment=False,
+        nested_block_comment=False,
+    )
+
+
 def find_quoted_placeholders(template: str) -> list[str]:
     """扫描位于单引号、双引号或反引号字面量内部的占位符参数名（正确跳过反斜杠及双写引号转义）。"""
     found: list[str] = []
-    quote: str | None = None
-    i = 0
-    n = len(template)
-    while i < n:
-        ch = template[i]
-        if quote is not None:
-            if ch == "\\" and quote in ("'", '"') and i + 1 < n:
-                i += 2
-                continue
-            if ch == quote and i + 1 < n and template[i + 1] == quote:
-                i += 2
-                continue
-        if template.startswith("#{", i):
-            m = PLACEHOLDER_RE.match(template, i)
-            if quote is not None:
-                found.append(m.group(1) if m else "")
+    for tok in _iter_template_tokens(template):
+        if tok.kind not in ("string", "ident"):
+            continue
+        pos = 0
+        body = tok.text
+        while True:
+            idx = body.find("#{", pos)
+            if idx < 0:
+                break
+            m = PLACEHOLDER_RE.match(body, idx)
             if m:
-                i = m.end()
-                continue
-        elif quote is None:
-            if ch in "'\"`":
-                quote = ch
-        elif ch == quote:
-            quote = None
-        i += 1
+                found.append(m.group(1))
+                pos = m.end()
+            else:
+                found.append("")
+                pos = idx + 2
     return found
-
-
-# 内部私有别名（不放入 __all__，严守 A04 零下划线导出规范）
-_quoted_placeholders = find_quoted_placeholders
 
 
 def _has_unquoted_dollar_quote(text: str) -> bool:
     """仅在非单引号/双引号/反引号字面量外部检测 PG 美元引号（避免误杀 REGEXP_EXTRACT 中的 `$`）。"""
-    out: list[str] = []
-    quote: str | None = None
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if quote is None:
-            if ch in "'\"`":
-                quote = ch
-                out.append(" ")
-            else:
-                out.append(ch)
-        else:
-            # 兼容 MySQL/StarRocks 反斜杠转义（如 \' / \" / \\）
-            if ch == "\\" and quote in ("'", '"') and i + 1 < n:
-                i += 2
-                continue
-            # 处理标准 SQL 双写引号转义 ''
-            if ch == quote:
-                if i + 1 < n and text[i + 1] == quote:
-                    i += 2
-                    continue
-                quote = None
-                out.append(" ")
-        i += 1
-    return bool(_DOLLAR_QUOTE_RE.search("".join(out)))
+    outside = "".join(
+        tok.text if tok.kind not in ("string", "ident") else " "
+        for tok in _iter_template_tokens(text)
+    )
+    return bool(_DOLLAR_QUOTE_RE.search(outside))
 
 
 def validate_template(sql_template: Any, params_schema: Any) -> list[str]:
