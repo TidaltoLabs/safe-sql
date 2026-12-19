@@ -40,7 +40,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: uv run --extra dev pytest -q
+      - run: uv run --extra dev pytest -m "not infra" -q
 
   coverage:
     name: Coverage
@@ -51,4 +51,34 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: '3.12'
-      - run: uv run --extra dev pytest --cov=tidaltolabs.safe_sql --cov-report=term-missing --cov-fail-under=85
+      - run: uv run --extra dev pytest -m "not infra" --cov=tidaltolabs.safe_sql --cov-report=term-missing --cov-fail-under=85
+
+  infra-tests:
+    name: Infra Tests (PostgreSQL 16)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: agent_test
+          POSTGRES_PASSWORD: agent_test
+          POSTGRES_DB: agent_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U agent_test -d agent_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      TEST_POSTGRES_URL: postgresql://agent_test:agent_test@127.0.0.1:5432/agent_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.12'
+      - run: uv sync --extra dev --extra ast
+      - run: uv pip install --python .venv/bin/python "asyncpg>=0.29"
+      - name: Run real PostgreSQL 16 tests
+        run: uv run --no-sync --extra dev pytest -m infra -v

@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [1.1.0-rc.1] - 2026-12-19
 
 ### 破坏性变更
 - **AST 表模型去宿主化**：移除 `SpaceTable` 与跨数据源校验（`asset_id`、`asset_code`、`datasource_code`），重构为纯 SQL 语义的 `AllowedTableSpec`（`schema`、`table`、`columns`、`blocked_columns`、`catalog` 与 `qualified_name`）；`QueryStaticResult` 移除 `datasource_code`/`asset_ids`，新增 `issues: list[StaticCheckIssue]`、`referenced_tables: list[AllowedTableSpec]` 与 `error_codes` 属性。
