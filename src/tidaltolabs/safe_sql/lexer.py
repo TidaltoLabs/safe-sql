@@ -49,12 +49,13 @@ _NESTED_BLOCK_COMMENT_DIALECTS: frozenset[str] = frozenset({"postgres", "postgre
 
 @dataclass(frozen=True, slots=True)
 class SqlToken:
-    """单个 SQL 词法单元（保留原始文本切片与字符偏移 `[start, end)`）。"""
+    """单个 SQL 词法单元（保留原始文本切片、字符偏移 `[start, end)` 与闭合状态）。"""
 
     kind: SqlTokenKind
     text: str
     start: int
     end: int
+    closed: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,12 +108,14 @@ def _find_line_comment_end(text: str, start: int) -> int:
     return n
 
 
-def _skip_block_comment(text: str, start: int, *, nested: bool) -> int:
-    """跳过 `/* ... */` 块注释；`nested=True` 时支持 PG/DuckDB 嵌套块注释深度计数。"""
+def _skip_block_comment(text: str, start: int, *, nested: bool) -> tuple[int, bool]:
+    """跳过 `/* ... */` 块注释并返回 `(结束偏移, 是否闭合)`；`nested=True` 时支持 PG/DuckDB 嵌套深度计数。"""
     n = len(text)
     if not nested:
         end = text.find("*/", start + 2)
-        return n if end < 0 else end + 2
+        if end < 0:
+            return n, False
+        return end + 2, True
     depth = 1
     pos = start + 2
     while pos < n and depth > 0:
@@ -127,7 +130,7 @@ def _skip_block_comment(text: str, start: int, *, nested: bool) -> int:
             pos += 2
             continue
         pos += 1
-    return pos
+    return pos, depth == 0
 
 
 def _is_pg_escape_string_prefix(text: str, quote_pos: int) -> bool:
@@ -164,8 +167,8 @@ def _scan_quoted(
     *,
     close_quote: str | None = None,
     allow_backslash: bool,
-) -> int:
-    """从开引号位置扫描至对应闭合引号后一位（支持双写引号与可选反斜杠转义；未闭合则扫描至末尾）。"""
+) -> tuple[int, bool]:
+    """从开引号位置扫描至对应闭合引号后一位并返回 `(结束偏移, 是否闭合)`（支持双写与可选反斜杠转义）。"""
     n = len(text)
     end_ch = quote if close_quote is None else close_quote
     pos = start + 1
@@ -178,9 +181,9 @@ def _scan_quoted(
             if pos + 1 < n and text[pos + 1] == end_ch:
                 pos += 2
                 continue
-            return pos + 1
+            return pos + 1, True
         pos += 1
-    return n
+    return n, False
 
 
 def iter_sql_tokens(
@@ -243,8 +246,8 @@ def iter_sql_tokens(
 
         # 3. 块注释（PG / DuckDB 支持嵌套深度计数）
         if ch == "/" and nxt == "*":
-            j = _skip_block_comment(sql, i, nested=flags.nested_block_comment)
-            yield SqlToken("block_comment", sql[i:j], i, j)
+            j, closed = _skip_block_comment(sql, i, nested=flags.nested_block_comment)
+            yield SqlToken("block_comment", sql[i:j], i, j, closed=closed)
             i = j
             continue
 
@@ -253,8 +256,11 @@ def iter_sql_tokens(
             tag = _match_dollar_tag(sql, i)
             if tag is not None:
                 close_pos = sql.find(tag, i + len(tag))
-                j = n if close_pos < 0 else close_pos + len(tag)
-                yield SqlToken("dollar_string", sql[i:j], i, j)
+                if close_pos < 0:
+                    j, closed = n, False
+                else:
+                    j, closed = close_pos + len(tag), True
+                yield SqlToken("dollar_string", sql[i:j], i, j, closed=closed)
                 i = j
                 continue
 
@@ -263,29 +269,29 @@ def iter_sql_tokens(
             allow_bs = flags.backslash_escape or (
                 flags.pg_escape_string and _is_pg_escape_string_prefix(sql, i)
             )
-            j = _scan_quoted(sql, i, "'", allow_backslash=allow_bs)
-            yield SqlToken("string", sql[i:j], i, j)
+            j, closed = _scan_quoted(sql, i, "'", allow_backslash=allow_bs)
+            yield SqlToken("string", sql[i:j], i, j, closed=closed)
             i = j
             continue
 
         # 6. 双引号标识符
         if ch == '"':
-            j = _scan_quoted(sql, i, '"', allow_backslash=double_quote_backslash)
-            yield SqlToken("ident", sql[i:j], i, j)
+            j, closed = _scan_quoted(sql, i, '"', allow_backslash=double_quote_backslash)
+            yield SqlToken("ident", sql[i:j], i, j, closed=closed)
             i = j
             continue
 
         # 7. 反引号标识符（方言允许时）
         if flags.backtick_quote and ch == "`":
-            j = _scan_quoted(sql, i, "`", allow_backslash=False)
-            yield SqlToken("ident", sql[i:j], i, j)
+            j, closed = _scan_quoted(sql, i, "`", allow_backslash=False)
+            yield SqlToken("ident", sql[i:j], i, j, closed=closed)
             i = j
             continue
 
         # 8. 方括号标识符 `[...]`（仅在 SQLite / T-SQL 等方言开启；支持 `]]` 转义）
         if flags.bracket_ident and ch == "[":
-            j = _scan_quoted(sql, i, "[", close_quote="]", allow_backslash=False)
-            yield SqlToken("ident", sql[i:j], i, j)
+            j, closed = _scan_quoted(sql, i, "[", close_quote="]", allow_backslash=False)
+            yield SqlToken("ident", sql[i:j], i, j, closed=closed)
             i = j
             continue
 

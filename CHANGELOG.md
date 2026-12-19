@@ -29,6 +29,11 @@ All notable changes to this project will be documented in this file.
 - **投影改写精简与保留**：`projection_rewrite.py` 合并重复浅 DFS 为 `_iter_shallow_nodes()`，保留仓外推荐契约 `extract_select_physical_columns` / `HiddenColumnSpec` / `HiddenColumnInjectionResult` / `inject_hidden_select_columns`。
 - **增量测试**：新增 `tests/test_m34c_lexer_and_hardening.py`（多方言词法、MySQL 系统变量、重复别名 fail-closed 与 Hypothesis 对抗属性测试），并同步更新 `test_infra_postgres.py` 中的 M29 P2 断言。
 
+### M37-Fix 词法增强与公开导出收口（同版本 `1.1.0rc1` 增量）
+- **`SqlToken.closed` 闭合状态标记**：在 `lexer.py` 中为 `SqlToken` 新增布尔字段 `closed: bool = True`，对未闭合的单引号、双引号、反引号、方括号标识符、美元引号与块注释（含 PG/DuckDB 嵌套块注释）精确标记 `closed=False`，其余已闭合与普通 token 保持 `True`，供下游 `agent-plugins/excel` 消除重复闭合判定逻辑。
+- **公开导出 `DialectLexFlags` 与 `dialect_lex_flags()`**：从 `tidaltolabs.safe_sql` 顶层 `__init__.py` 公开导出只读词法开关对象与解析函数（`__all__` 更新为 56 项），零新增运行时依赖（保持 `dependencies = []`）。
+- **增量测试**：在 `tests/test_m34c_lexer_and_hardening.py` 补齐 `SqlToken.closed` 闭合/未闭合边界、`dialect_lex_flags()` 多方言与只读覆写断言及零依赖校验，同步更新 `tests/test_safe_sql.py` 的 `__all__` 计数。
+
 ## [1.0.0] - 2026-12-19
 
 - **正式版 GA 发布**：基于 `v1.0.0-rc.3` 稳定基线正式升版至 `1.0.0`（PyPI `1.0.0`），全 8 仓锁步对齐。

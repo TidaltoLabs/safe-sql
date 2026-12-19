@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+from dataclasses import FrozenInstanceError
+from pathlib import Path
+
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from tidaltolabs.safe_sql import (
     AllowedTableSpec,
+    DialectLexFlags,
     SqlToken,
     check_query_static,
+    dialect_lex_flags,
     forbidden_system_variables,
     iter_sql_tokens,
     parse_single_sql,
@@ -109,6 +114,7 @@ def test_lexer_multidialect_quotes_comments_and_delimiters() -> None:
     ):
         toks = _assert_lossless(unclosed, dialect)
         assert len(toks) == 1
+        assert toks[0].closed is False
 
     # 8. 单独 `\r` 换行正确终结行注释
     cr_toks = _assert_lossless("SELECT 1 -- c\rLIMIT 2", "ansi")
@@ -263,3 +269,182 @@ def test_property_mysql_sysvar_embedded_in_expressions(var_expr: str) -> None:
     sql = f"SELECT id FROM app.users WHERE CASE WHEN LENGTH({var_expr}) > 0 THEN 1 ELSE 0 END = 1"
     res = check_query_static(sql, EMPTY_SCHEMA, [users], dialect="mysql")
     assert res.error_codes == ["SYSTEM_VARIABLE_FORBIDDEN"]
+
+
+@pytest.mark.parametrize(
+    ("sql", "dialect", "expected_kind"),
+    [
+        ("'", "ansi", "string"),
+        ("'unclosed", "ansi", "string"),
+        ("'escaped''", "ansi", "string"),
+        (r"'escaped\'", "mysql", "string"),
+        (r"E'escaped\'", "postgres", "string"),
+        ('"', "ansi", "ident"),
+        ('"unclosed', "ansi", "ident"),
+        ('"doubled""', "ansi", "ident"),
+        ("`", "mysql", "ident"),
+        ("`unclosed", "mysql", "ident"),
+        ("`doubled``", "mysql", "ident"),
+        ("[", "sqlite", "ident"),
+        ("[unclosed", "sqlite", "ident"),
+        ("[doubled]]", "sqlite", "ident"),
+        ("$$unclosed", "postgres", "dollar_string"),
+        ("$$$", "postgres", "dollar_string"),
+        ("$tag$unclosed", "snowflake", "dollar_string"),
+        ("/*", "ansi", "block_comment"),
+        ("/* unclosed", "ansi", "block_comment"),
+        ("/* outer /* inner */", "postgres", "block_comment"),
+        ("/* outer /* inner */", "duckdb", "block_comment"),
+    ],
+)
+def test_sql_token_closed_false_cases(sql: str, dialect: str, expected_kind: str) -> None:
+    """精确覆盖全部 6 类未闭合 token（含单字符、转义结尾、双写结尾与嵌套块注释边界）。"""
+    toks = _assert_lossless(sql, dialect)
+    if sql.startswith("E'"):
+        assert len(toks) == 2
+        assert toks[0].kind == "word" and toks[0].text == "E" and toks[0].closed is True
+    else:
+        assert len(toks) == 1
+    assert toks[-1].kind == expected_kind
+    assert toks[-1].closed is False
+
+
+@pytest.mark.parametrize(
+    ("sql", "dialect", "expected_kind"),
+    [
+        ("''", "ansi", "string"),
+        ("'ok'", "ansi", "string"),
+        (r"'C:\'", "ansi", "string"),
+        (r"'it\'s'", "mysql", "string"),
+        ('""', "ansi", "ident"),
+        ('"col""name"', "ansi", "ident"),
+        ("``", "mysql", "ident"),
+        ("`col``name`", "mysql", "ident"),
+        ("[]", "sqlite", "ident"),
+        ("[col]]name]", "sqlite", "ident"),
+        ("$$$$", "postgres", "dollar_string"),
+        ("$$ok$$", "postgres", "dollar_string"),
+        ("$tag$ok$tag$", "duckdb", "dollar_string"),
+        ("/**/", "ansi", "block_comment"),
+        ("/* ok */", "ansi", "block_comment"),
+        ("/* /* inner */", "mysql", "block_comment"),
+        ("/* outer /* inner */ end */", "postgres", "block_comment"),
+    ],
+)
+def test_sql_token_closed_true_cases(sql: str, dialect: str, expected_kind: str) -> None:
+    """已闭合引号、美元引号与块注释必须保持 `closed=True`。"""
+    toks = _assert_lossless(sql, dialect)
+    assert len(toks) == 1
+    assert toks[0].kind == expected_kind
+    assert toks[0].closed is True
+
+
+def test_sql_token_mixed_stream_and_default_closed() -> None:
+    """混合 SQL 流中仅末尾未闭合 token 为 `closed=False`，其余与手动构造 token 默认为 `True`。"""
+    default_tok = SqlToken("word", "SELECT", 0, 6)
+    assert default_tok.closed is True
+
+    toks = _assert_lossless("SELECT 'ok', \"id\" FROM [t] -- note\nWHERE a = 'oops", "sqlite")
+    assert all(tok.closed for tok in toks[:-1])
+    assert toks[-1].kind == "string"
+    assert toks[-1].text == "'oops"
+    assert toks[-1].closed is False
+
+    dq_bs_toks = _assert_lossless(r'"escaped\"', "ansi")
+    assert len(dq_bs_toks) == 1  # 默认 double_quote_backslash=False，\" 处即闭合
+    assert dq_bs_toks[0].closed is True
+    dq_bs_unclosed = list(iter_sql_tokens(r'"escaped\"', dialect="ansi", double_quote_backslash=True))
+    assert len(dq_bs_unclosed) == 1
+    assert dq_bs_unclosed[0].closed is False
+
+
+def test_dialect_lex_flags_public_api_and_readonly() -> None:
+    """验证公开 `DialectLexFlags` / `dialect_lex_flags` 多方言配置、归一化、显式覆写与只读约束。"""
+    ansi = dialect_lex_flags()
+    assert isinstance(ansi, DialectLexFlags)
+    assert ansi == DialectLexFlags(
+        backslash_escape=False,
+        hash_comment=False,
+        pg_escape_string=True,
+        backtick_quote=False,
+        bracket_ident=False,
+        dollar_quote=False,
+        nested_block_comment=False,
+    )
+    assert dialect_lex_flags("") == ansi
+    assert dialect_lex_flags("  ANSI ") == ansi
+
+    for name in ("mysql", "starrocks", "doris", " MySQL "):
+        f = dialect_lex_flags(name)
+        assert f.backslash_escape is True
+        assert f.hash_comment is True
+        assert f.pg_escape_string is False
+        assert f.backtick_quote is True
+        assert f.bracket_ident is False
+        assert f.dollar_quote is False
+        assert f.nested_block_comment is False
+
+    for name in ("postgres", "postgresql", "duckdb"):
+        f = dialect_lex_flags(name)
+        assert f.backslash_escape is False
+        assert f.hash_comment is False
+        assert f.pg_escape_string is True
+        assert f.dollar_quote is True
+        assert f.nested_block_comment is True
+        assert f.bracket_ident is False
+        assert f.backtick_quote is (name == "duckdb")
+
+    assert dialect_lex_flags("snowflake").dollar_quote is True
+    assert dialect_lex_flags("snowflake").nested_block_comment is False
+
+    for name in ("sqlite", "tsql", "mssql", "sqlserver", "access"):
+        f = dialect_lex_flags(name)
+        assert f.bracket_ident is True
+        assert f.backtick_quote is (name == "sqlite")
+        assert f.backslash_escape is False
+
+    for name in ("bigquery", "spark", "hive", "databricks"):
+        f = dialect_lex_flags(name)
+        assert f.backtick_quote is True
+        assert f.backslash_escape is False
+        assert f.dollar_quote is False
+
+    # 未知方言回退到安全默认值（关闭反斜杠、# 注释、反引号、方括号、美元引号与嵌套块注释）
+    unknown = dialect_lex_flags("oracle")
+    assert unknown == DialectLexFlags(
+        backslash_escape=False,
+        hash_comment=False,
+        pg_escape_string=False,
+        backtick_quote=False,
+        bracket_ident=False,
+        dollar_quote=False,
+        nested_block_comment=False,
+    )
+
+    # 显式关键字覆写优先级高于方言默认
+    overridden = dialect_lex_flags(
+        "ansi",
+        backslash_escape=True,
+        backtick_quote=True,
+        bracket_ident=True,
+        dollar_quote=True,
+        hash_comment=True,
+        nested_block_comment=True,
+    )
+    assert overridden.backslash_escape is True
+    assert overridden.backtick_quote is True
+    assert overridden.bracket_ident is True
+    assert overridden.dollar_quote is True
+    assert overridden.hash_comment is True
+    assert overridden.nested_block_comment is True
+
+    # frozen dataclass 禁止原地篡改
+    with pytest.raises(FrozenInstanceError):
+        ansi.backslash_escape = True  # type: ignore[misc]
+
+
+def test_pyproject_keeps_zero_runtime_dependencies() -> None:
+    """守卫 `safe-sql` 保持 `1.1.0rc1` 版本号与零硬运行时依赖。"""
+    pyproject_text = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "1.1.0rc1"' in pyproject_text
+    assert "\ndependencies = []\n" in pyproject_text

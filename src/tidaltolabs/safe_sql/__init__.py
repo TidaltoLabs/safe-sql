@@ -25,7 +25,9 @@ from .contracts import (
     summarize_db_error,
 )
 from .lexer import (
+    DialectLexFlags,
     SqlToken,
+    dialect_lex_flags,
     iter_sql_tokens,
 )
 from .limit_strip import (
@@ -73,6 +75,7 @@ __all__ = [
     "AllowedTableSpec",
     "CONNECTION_ERROR_CODES",
     "DEFAULT_MAX_LENGTH",
+    "DialectLexFlags",
     "FLOAT_ABS_MAX",
     "FLOAT_ABS_MIN",
     "FORBIDDEN_FUNCTIONS",
@@ -103,6 +106,7 @@ __all__ = [
     "check_scalar_param",
     "check_string_chars",
     "coerce_params",
+    "dialect_lex_flags",
     "extract_select_physical_columns",
     "find_quoted_placeholders",
     "forbidden_function_calls",
