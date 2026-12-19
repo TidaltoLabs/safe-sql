@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.0-rc.3] - 2026-12-19
+
+- 全 8 仓锁步对齐 `v1.0.0-rc.3`（PyPI `1.0.0rc3`）。
+
 ## [1.0.0-rc.2] - 2026-12-19
 
 - 锁步升版至 `1.0.0-rc.2`（PyPI `1.0.0rc2`），对齐全 8 仓 RC2 基线。
