@@ -45,6 +45,8 @@ _BRACKET_IDENT_DIALECTS: frozenset[str] = frozenset({"sqlite", "tsql", "mssql", 
 _DOLLAR_QUOTE_DIALECTS: frozenset[str] = frozenset({"postgres", "postgresql", "duckdb", "snowflake"})
 # 支持嵌套 `/* /* ... */ ... */` 块注释的方言
 _NESTED_BLOCK_COMMENT_DIALECTS: frozenset[str] = frozenset({"postgres", "postgresql", "duckdb"})
+# 常见 SQL 方言简称别名映射，统一归一化为标准方言名
+_DIALECT_ALIASES: dict[str, str] = {"pg": "postgres", "sr": "starrocks"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,7 +84,8 @@ def dialect_lex_flags(
     nested_block_comment: bool | None = None,
 ) -> DialectLexFlags:
     """根据 SQL 方言及可选显式覆写开关返回词法特性配置。"""
-    eff = (dialect or "ansi").strip().lower()
+    raw = (dialect or "ansi").strip().lower()
+    eff = _DIALECT_ALIASES.get(raw, raw)
     return DialectLexFlags(
         backslash_escape=(eff in _BACKSLASH_ESCAPE_DIALECTS) if backslash_escape is None else backslash_escape,
         hash_comment=(eff in _HASH_COMMENT_DIALECTS) if hash_comment is None else hash_comment,

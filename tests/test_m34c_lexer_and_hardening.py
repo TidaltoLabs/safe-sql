@@ -443,6 +443,25 @@ def test_dialect_lex_flags_public_api_and_readonly() -> None:
         ansi.backslash_escape = True  # type: ignore[misc]
 
 
+def test_dialect_lex_flags_aliases() -> None:
+    """验证 `pg`/`sr` 等方言简称别名（大小写不敏感）与全称词法开关及 token 流完全一致。"""
+    # 方言简称开关归一化断言
+    assert dialect_lex_flags("pg") == dialect_lex_flags("postgres")
+    assert dialect_lex_flags("PG") == dialect_lex_flags("postgres")
+    assert dialect_lex_flags("sr") == dialect_lex_flags("starrocks")
+    assert dialect_lex_flags("SR") == dialect_lex_flags("starrocks")
+
+    # 词法切分结果与全称完全一致
+    pg_sql = "SELECT $$a;b$$"
+    assert list(iter_sql_tokens(pg_sql, dialect="pg")) == list(
+        iter_sql_tokens(pg_sql, dialect="postgres")
+    )
+    sr_sql = "SELECT 'a\\';b'"
+    assert list(iter_sql_tokens(sr_sql, dialect="sr")) == list(
+        iter_sql_tokens(sr_sql, dialect="starrocks")
+    )
+
+
 def test_pyproject_keeps_zero_runtime_dependencies() -> None:
     """守卫 `safe-sql` 保持 `1.1.0rc1` 版本号与零硬运行时依赖。"""
     pyproject_text = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
