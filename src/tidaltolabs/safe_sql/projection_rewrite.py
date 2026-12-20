@@ -15,6 +15,8 @@ from typing import Any, Literal, get_args
 from ._ast_utils import normalize_sqlglot_dialect, parse_single_sql, require_sqlglot
 from .forbidden_functions import is_dynamic_column_node
 
+# `HiddenColumnSkipReason` 为 `typing.Literal` 类型别名，可通过 `typing.get_args(HiddenColumnSkipReason)` 反射全部合法值
+# （请勿当作 `Enum` 迭代）。配套运行时集合常量为 `HIDDEN_COLUMN_SKIP_REASONS`（`frozenset[str]`）。
 HiddenColumnSkipReason = Literal[
     "EMPTY_INPUT",
     "NO_USABLE_COLUMNS",
@@ -33,6 +35,7 @@ HiddenColumnSkipReason = Literal[
 ]
 
 HIDDEN_COLUMN_SKIP_REASONS: frozenset[str] = frozenset(get_args(HiddenColumnSkipReason))
+"""隐藏列注入跳过原因码集合常量（由 `HiddenColumnSkipReason` 经 `typing.get_args` 派生）。"""
 
 _SAFE_ALIAS_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _EXTRA_AGG_FUNC_NAMES: frozenset[str] = frozenset(

@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.0-rc.2] - 2026-12-21
+
+### 文档与说明
+- 在 `ast_guard.py` 与 `projection_rewrite.py` 中明确注明 `StaticCheckErrorCode` 与 `HiddenColumnSkipReason` 为 `typing.Literal` 类型别名，可通过 `typing.get_args(...)` 反射全部合法值（勿当作 `Enum` 迭代），配套运行时 `frozenset[str]` 常量分别为 `STATIC_CHECK_ERROR_CODES` 与 `HIDDEN_COLUMN_SKIP_REASONS`。
+- 依 `TidaltoLabs/agent-kit` 全生态锁步发版纪律升版至 `1.2.0rc2`（`v1.2.0-rc.2`）。
+
 ## [1.2.0-rc.1] - 2026-12-20
 
 ### 新增与改进

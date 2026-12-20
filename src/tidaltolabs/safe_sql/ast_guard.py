@@ -47,6 +47,8 @@ from .projection_rewrite import (
 from .schema import build_example_values, validate_params_schema
 from .template import render_template, validate_template
 
+# `StaticCheckErrorCode` 为 `typing.Literal` 类型别名，可通过 `typing.get_args(StaticCheckErrorCode)` 反射全部合法值
+# （请勿当作 `Enum` 迭代）。配套运行时集合常量为 `STATIC_CHECK_ERROR_CODES`（`frozenset[str]`）。
 StaticCheckErrorCode = Literal[
     "INVALID_PARAMS_SCHEMA",
     "INVALID_TEMPLATE",
@@ -73,6 +75,7 @@ StaticCheckErrorCode = Literal[
 ]
 
 STATIC_CHECK_ERROR_CODES: frozenset[str] = frozenset(get_args(StaticCheckErrorCode))
+"""静态校验稳定错误码集合常量（由 `StaticCheckErrorCode` 经 `typing.get_args` 派生）。"""
 
 __all__ = [
     "AllowedTableSpec",
