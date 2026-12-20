@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.1.0-rc.3] - 2026-12-20
+
+### 变更
+- **锁步升版**：对齐 `TidaltoLabs/agent-kit` 全生态锁步升版至 `1.1.0rc3`（`v1.1.0-rc.3`），本仓当轮无功能代码变更。
+
 ## [1.1.0-rc.2] - 2026-12-20
 
 ### 新增与改进

@@ -463,7 +463,7 @@ def test_dialect_lex_flags_aliases() -> None:
 
 
 def test_pyproject_keeps_zero_runtime_dependencies() -> None:
-    """守卫 `safe-sql` 保持 `1.1.0rc2` 版本号与零硬运行时依赖。"""
+    """守卫 `safe-sql` 保持 `1.1.0rc3` 版本号与零硬运行时依赖。"""
     pyproject_text = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.1.0rc2"' in pyproject_text
+    assert 'version = "1.1.0rc3"' in pyproject_text
     assert "\ndependencies = []\n" in pyproject_text
