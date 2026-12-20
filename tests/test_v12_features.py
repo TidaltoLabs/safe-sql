@@ -399,3 +399,151 @@ def test_error_codes_and_skip_reasons_contract_and_details() -> None:
     )
     assert skip_res.skipped_reason == "SELECTS_STAR"
     assert skip_res.skipped_reason in HIDDEN_COLUMN_SKIP_REASONS
+
+
+def test_struct_dot_access_blocked_and_whitelist_and_issue_details_immutable() -> None:
+    """v1.2.0-rc.3：结构体/嵌套列点号访问不得绕过 blocked_columns / columns 白名单，且 details 只读不可变。"""
+    # 1. StaticCheckIssue.details 只读封装与入参隔离
+    raw_details: dict[str, Any] = {"columns": ["secret"]}
+    issue = StaticCheckIssue("BLOCKED_COLUMN", "禁用列", details=raw_details)
+    raw_details["mutated"] = True
+    assert "mutated" not in issue.details
+    with pytest.raises(TypeError):
+        issue.details["inject"] = "boom"  # type: ignore[index]
+
+    # 2. 结构体访问：包含 blocked_columns={"ssn_struct", "u"} 与 columns={"id", "allowed_struct"}
+    # 故意把表别名同名 "u" 放入 blocked_columns，验证绝不把表别名误判为禁用列名
+    users = AllowedTableSpec(
+        schema="public",
+        table="users",
+        columns=frozenset({"id", "allowed_struct"}),
+        blocked_columns=frozenset({"ssn_struct", "u"}),
+    )
+    users_cat = AllowedTableSpec(
+        catalog="cat",
+        schema="public",
+        table="users",
+        columns=frozenset({"id", "allowed_struct"}),
+        blocked_columns=frozenset({"ssn_struct"}),
+    )
+    users_blocked_only = AllowedTableSpec(
+        schema="public",
+        table="users",
+        blocked_columns=frozenset({"ssn_struct", "u"}),
+    )
+
+    # 合法结构体访问必须放行（含无限定 2 段、表别名 3 段、嵌套 4 段与别名与 blocked 同名）
+    for ok_sql, tbls, dialect in (
+        ("SELECT allowed_struct.val FROM public.users", [users], "postgres"),
+        ("SELECT u.allowed_struct.val FROM public.users u", [users], "postgres"),
+        ("SELECT u.allowed_struct.nested.val FROM public.users u", [users], "starrocks"),
+        ("SELECT public.users.allowed_struct.val FROM public.users", [users], "postgres"),
+        ("SELECT u.id FROM public.users u", [users_blocked_only], "postgres"),
+        ("SELECT u.allowed_struct.val FROM public.users u", [users_blocked_only], "postgres"),
+    ):
+        ok_res = check_query_static(ok_sql, EMPTY_SCHEMA, tbls, dialect=dialect)
+        assert ok_res.ok, (ok_sql, ok_res.error_codes, ok_res.problems)
+
+    # 违规结构体访问必须拦截：同时命中 BLOCKED_COLUMN 与 COLUMN_NOT_ALLOWED（根列名精准为 ssn_struct）
+    for bad_sql, tbls, dialect in (
+        ("SELECT ssn_struct.val FROM public.users", [users], "postgres"),
+        ("SELECT u.ssn_struct.val FROM public.users u", [users], "postgres"),
+        ("SELECT ssn_struct.nested.val FROM public.users", [users], "starrocks"),
+        ("SELECT u.ssn_struct.nested.val FROM public.users u", [users], "starrocks"),
+        ("SELECT public.users.ssn_struct.val FROM public.users", [users], "postgres"),
+        ("SELECT cat.public.users.ssn_struct.val FROM cat.public.users", [users_cat], "starrocks"),
+    ):
+        bad_res = check_query_static(bad_sql, EMPTY_SCHEMA, tbls, dialect=dialect)
+        assert not bad_res.ok, bad_sql
+        assert "BLOCKED_COLUMN" in bad_res.error_codes, (bad_sql, bad_res.error_codes)
+        assert "COLUMN_NOT_ALLOWED" in bad_res.error_codes, (bad_sql, bad_res.error_codes)
+        blk_issue = next(it for it in bad_res.issues if it.code == "BLOCKED_COLUMN")
+        wl_issue = next(it for it in bad_res.issues if it.code == "COLUMN_NOT_ALLOWED")
+        assert blk_issue.details == {"columns": ["ssn_struct"]}, (bad_sql, blk_issue.details)
+        assert wl_issue.details == {"columns": ["ssn_struct"]}, (bad_sql, wl_issue.details)
+
+    # 仅设 blocked_columns（无 columns 白名单）时也必须精准拦截 ssn_struct.val 与 u.ssn_struct.val
+    for bad_blk_sql in (
+        "SELECT ssn_struct.val FROM public.users",
+        "SELECT u.ssn_struct.val FROM public.users u",
+        "SELECT u.ssn_struct.nested.val FROM public.users u",
+        "SELECT public.users.ssn_struct.val FROM public.users",
+    ):
+        res_blk = check_query_static(bad_blk_sql, EMPTY_SCHEMA, [users_blocked_only], dialect="starrocks")
+        assert res_blk.error_codes == ["BLOCKED_COLUMN"], (bad_blk_sql, res_blk.error_codes)
+        assert res_blk.issues[0].details == {"columns": ["ssn_struct"]}
+
+    # 仅设 columns 白名单时，非白名单结构体 secret_struct.val 必须按 COLUMN_NOT_ALLOWED 拦截
+    res_secret = check_query_static(
+        "SELECT secret_struct.val FROM public.users",
+        EMPTY_SCHEMA,
+        [users],
+        dialect="duckdb",
+    )
+    assert res_secret.error_codes == ["COLUMN_NOT_ALLOWED"], res_secret.error_codes
+    assert res_secret.issues[0].details == {"columns": ["secret_struct"]}
+
+    # 3. EXISTS / COUNT 中 <struct>.* 通配符不得绕过 blocked_columns 与 columns 白名单，
+    #    同时必须放行合法表级通配符 u.* / public.users.* / cat.public.users.* 与授权结构体通配符
+    for ok_star_sql, tbls, dialect in (
+        ("SELECT id FROM public.users WHERE EXISTS (SELECT u.* FROM public.users u)", [users], "postgres"),
+        ("SELECT id FROM public.users WHERE EXISTS (SELECT public.users.* FROM public.users)", [users], "postgres"),
+        (
+            "SELECT id FROM cat.public.users WHERE EXISTS (SELECT cat.public.users.* FROM cat.public.users)",
+            [users_cat],
+            "starrocks",
+        ),
+        (
+            "SELECT id FROM public.users WHERE EXISTS (SELECT u.allowed_struct.* FROM public.users u)",
+            [users],
+            "postgres",
+        ),
+        (
+            "SELECT id FROM public.users WHERE EXISTS (SELECT allowed_struct.* FROM public.users)",
+            [users],
+            "duckdb",
+        ),
+    ):
+        res_ok_star = check_query_static(ok_star_sql, EMPTY_SCHEMA, tbls, dialect=dialect)
+        assert res_ok_star.ok, (ok_star_sql, res_ok_star.error_codes, res_ok_star.problems)
+
+    for bad_star_sql, tbls, dialect in (
+        (
+            "SELECT id FROM public.users WHERE EXISTS (SELECT u.ssn_struct.* FROM public.users u)",
+            [users],
+            "postgres",
+        ),
+        (
+            "SELECT id FROM public.users WHERE EXISTS (SELECT ssn_struct.* FROM public.users)",
+            [users],
+            "duckdb",
+        ),
+        (
+            "SELECT id FROM public.users WHERE EXISTS (SELECT public.users.ssn_struct.* FROM public.users)",
+            [users],
+            "postgres",
+        ),
+        (
+            "SELECT id FROM public.users u WHERE EXISTS (SELECT u.ssn_struct.nested.* FROM public.users u)",
+            [users],
+            "postgres",
+        ),
+        (
+            "SELECT id FROM public.users u WHERE EXISTS "
+            "(SELECT 1 FROM public.users UNION SELECT u.ssn_struct.* FROM public.users u)",
+            [users],
+            "postgres",
+        ),
+        (
+            "SELECT COUNT(u.ssn_struct.*) FROM public.users u",
+            [users],
+            "postgres",
+        ),
+    ):
+        res_bad_star = check_query_static(bad_star_sql, EMPTY_SCHEMA, tbls, dialect=dialect)
+        assert "BLOCKED_COLUMN" in res_bad_star.error_codes, (bad_star_sql, res_bad_star.error_codes)
+        assert "COLUMN_NOT_ALLOWED" in res_bad_star.error_codes, (bad_star_sql, res_bad_star.error_codes)
+        blk_issue = next(it for it in res_bad_star.issues if it.code == "BLOCKED_COLUMN")
+        wl_issue = next(it for it in res_bad_star.issues if it.code == "COLUMN_NOT_ALLOWED")
+        assert blk_issue.details == {"columns": ["ssn_struct"]}, (bad_star_sql, blk_issue.details)
+        assert wl_issue.details == {"columns": ["ssn_struct"]}, (bad_star_sql, wl_issue.details)

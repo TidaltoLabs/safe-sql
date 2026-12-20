@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -388,17 +388,61 @@ def _check_unqualified_sources_allow(sources: Sequence[_SourceInfo], col_low: st
     return col_low in allowed_union
 
 
-def analyze_column_scope(
+@dataclass(frozen=True, slots=True)
+class ColumnScopeAnalysis:
+    """作用域感知列校验完整结果（包含重复别名、越权列与解析出的物理根列名）。"""
+
+    duplicate_aliases: list[str]
+    disallowed_columns: list[str]
+    root_columns: list[str]
+
+
+def _check_unqualified_col(
+    col: Any,
+    ancestors: Sequence[Any],
+    col_name: str,
+    *,
+    get_scope: Callable[[Any], _ScopeData],
+    exp: Any,
+    disallowed: set[str],
+    allow_projection_alias: bool,
+) -> None:
+    """按无限定列规则校验普通列或未能解析为表限定的结构体根列名。"""
+    if not ancestors:
+        union_node = _is_in_union_order(col, exp)
+        if union_node is not None:
+            left_sel = _leftmost_select_of_union(union_node, exp)
+            if left_sel is not None:
+                if allow_projection_alias and col_name in _select_projection_aliases(left_sel, exp):
+                    return
+                if not _check_unqualified_sources_allow(get_scope(left_sel).sources, col_name):
+                    disallowed.add(col_name)
+        return
+
+    if allow_projection_alias:
+        owner_sel = ancestors[0]
+        if _is_in_select_clause_shallow(col, owner_sel, ("group", "having", "order"), exp):
+            if col_name in _select_projection_aliases(owner_sel, exp):
+                return
+
+    visible_sources: list[_SourceInfo] = []
+    for sel in ancestors:
+        visible_sources.extend(get_scope(sel).sources)
+    if not _check_unqualified_sources_allow(visible_sources, col_name):
+        disallowed.add(col_name)
+
+
+def analyze_column_scope_detailed(
     tree: Any,
     pairs: Sequence[tuple[Any, AllowedTableSpec[Any]]],
     exp: Any,
     *,
     default_catalog: str | None = None,
     skip_col_ids: Collection[int] = (),
-) -> tuple[list[str], list[str]]:
-    """执行重复表别名 fail-closed 检查与作用域感知列白名单校验。
+) -> ColumnScopeAnalysis:
+    """执行重复表别名 fail-closed 检查、作用域感知列白名单校验，并收集解析出的物理根列名。
 
-    返回值：`(duplicate_aliases, disallowed_columns)`（均已去重排序）。
+    返回值：`ColumnScopeAnalysis(duplicate_aliases, disallowed_columns, root_columns)`（均已去重排序）。
     """
     ref_to_spec: dict[int, AllowedTableSpec[Any]] = {id(ref): spec for ref, spec in pairs}
     cte_cache: dict[int, frozenset[str] | None] = {}
@@ -425,6 +469,7 @@ def analyze_column_scope(
     skip_ids = set(skip_col_ids)
     using_col_ids: set[int] = set()
     disallowed: set[str] = set()
+    root_columns: set[str] = set()
 
     # 3. 检查 JOIN ... USING (...) 列
     if check_columns:
@@ -457,65 +502,146 @@ def analyze_column_scope(
     for col in tree.find_all(exp.Column):
         if id(col) in skip_ids or id(col) in using_col_ids:
             continue
-        if isinstance(col.this, exp.Star):
+        is_star = isinstance(col.this, exp.Star)
+        col_table_low = str(col.table or "").strip().lower()
+        # 仅跳过无限定 `*`；带限定符的 `<struct>.*` 仍须走作用域解析防 EXISTS/COUNT 绕过
+        if is_star and not col_table_low:
             continue
         col_low = str(col.name or "").strip().lower()
-        if not col_low:
+        if not is_star and not col_low:
             continue
 
         ancestors = _ancestor_selects(col, exp)
-        col_table_low = str(col.table or "").strip().lower()
         col_db_low = str(col.db or "").strip().lower()
         col_cat_low = str(col.catalog or "").strip().lower()
 
         if col_table_low:
             resolved: list[_SourceInfo] | None = None
-            for sel in ancestors:
-                scope = _get_scope(sel)
-                if col_cat_low and col_db_low:
-                    hits = scope.catalog_schema_table_map.get((col_cat_low, col_db_low, col_table_low))
+            target_col = col_low
+            is_unqualified_root = False
+            exact_table_match = False
+            if col_cat_low and col_db_low:
+                # 4 段限定：先精确匹配 (catalog, schema, table)，未命中时按结构体路径依次回退 (schema, table) 与表别名
+                for sel in ancestors:
+                    hits = _get_scope(sel).catalog_schema_table_map.get((col_cat_low, col_db_low, col_table_low))
                     if hits:
                         resolved = hits
+                        exact_table_match = True
                         break
-                elif col_db_low:
-                    hits = scope.schema_table_map.get((col_db_low, col_table_low))
+                if resolved is None:
+                    for sel in ancestors:
+                        hits = _get_scope(sel).schema_table_map.get((col_cat_low, col_db_low))
+                        if hits:
+                            resolved = hits
+                            target_col = col_table_low
+                            break
+                if resolved is None:
+                    for sel in ancestors:
+                        scope = _get_scope(sel)
+                        if col_cat_low in scope.ambiguous_bare_keys:
+                            duplicate_aliases.add(col_cat_low)
+                        hits = scope.alias_map.get(col_cat_low)
+                        if hits:
+                            resolved = hits
+                            target_col = col_db_low
+                            break
+                if resolved is None:
+                    target_col = col_cat_low
+                    is_unqualified_root = True
+            elif col_db_low:
+                # 3 段限定：先精确匹配 (schema, table)，未命中时回退至 alias.struct.field 或无限定多层结构体访问
+                for sel in ancestors:
+                    hits = _get_scope(sel).schema_table_map.get((col_db_low, col_table_low))
                     if hits:
                         resolved = hits
+                        exact_table_match = True
                         break
-                else:
+                if resolved is None:
+                    for sel in ancestors:
+                        scope = _get_scope(sel)
+                        if col_db_low in scope.ambiguous_bare_keys:
+                            duplicate_aliases.add(col_db_low)
+                        hits = scope.alias_map.get(col_db_low)
+                        if hits:
+                            resolved = hits
+                            target_col = col_table_low
+                            break
+                if resolved is None:
+                    target_col = col_db_low
+                    is_unqualified_root = True
+            else:
+                # 2 段限定：先查表别名/裸表名；所有祖先均未命中时视作无限定结构体根列名（fail-closed）
+                for sel in ancestors:
+                    scope = _get_scope(sel)
                     if col_table_low in scope.ambiguous_bare_keys:
                         duplicate_aliases.add(col_table_low)
                     hits = scope.alias_map.get(col_table_low)
                     if hits:
                         resolved = hits
+                        exact_table_match = True
                         break
-            if check_columns and resolved is not None and not _check_qualified_sources_allow(resolved, col_low):
-                disallowed.add(col_low)
+                if resolved is None:
+                    target_col = col_table_low
+                    is_unqualified_root = True
+
+            # 表级限定通配符（u.* / public.users.* / cat.public.users.*）不视为结构体根列名
+            if is_star and exact_table_match:
+                continue
+
+            root_columns.add(target_col)
+            if check_columns:
+                if is_unqualified_root:
+                    _check_unqualified_col(
+                        col,
+                        ancestors,
+                        target_col,
+                        get_scope=_get_scope,
+                        exp=exp,
+                        disallowed=disallowed,
+                        allow_projection_alias=False,
+                    )
+                elif resolved is not None and not _check_qualified_sources_allow(resolved, target_col):
+                    disallowed.add(target_col)
             continue
 
+        root_columns.add(col_low)
         if not check_columns:
             continue
 
-        if not ancestors:
-            union_node = _is_in_union_order(col, exp)
-            if union_node is not None:
-                left_sel = _leftmost_select_of_union(union_node, exp)
-                if left_sel is not None:
-                    if col_low in _select_projection_aliases(left_sel, exp):
-                        continue
-                    if not _check_unqualified_sources_allow(_get_scope(left_sel).sources, col_low):
-                        disallowed.add(col_low)
-            continue
+        _check_unqualified_col(
+            col,
+            ancestors,
+            col_low,
+            get_scope=_get_scope,
+            exp=exp,
+            disallowed=disallowed,
+            allow_projection_alias=True,
+        )
 
-        owner_sel = ancestors[0]
-        if _is_in_select_clause_shallow(col, owner_sel, ("group", "having", "order"), exp):
-            if col_low in _select_projection_aliases(owner_sel, exp):
-                continue
+    return ColumnScopeAnalysis(
+        duplicate_aliases=sorted(duplicate_aliases),
+        disallowed_columns=sorted(disallowed),
+        root_columns=sorted(root_columns),
+    )
 
-        visible_sources: list[_SourceInfo] = []
-        for sel in ancestors:
-            visible_sources.extend(_get_scope(sel).sources)
-        if not _check_unqualified_sources_allow(visible_sources, col_low):
-            disallowed.add(col_low)
 
-    return sorted(duplicate_aliases), sorted(disallowed)
+def analyze_column_scope(
+    tree: Any,
+    pairs: Sequence[tuple[Any, AllowedTableSpec[Any]]],
+    exp: Any,
+    *,
+    default_catalog: str | None = None,
+    skip_col_ids: Collection[int] = (),
+) -> tuple[list[str], list[str]]:
+    """执行重复表别名 fail-closed 检查与作用域感知列白名单校验（兼容旧二元组返回签名）。
+
+    返回值：`(duplicate_aliases, disallowed_columns)`（均已去重排序）。
+    """
+    analysis = analyze_column_scope_detailed(
+        tree,
+        pairs,
+        exp,
+        default_catalog=default_catalog,
+        skip_col_ids=skip_col_ids,
+    )
+    return analysis.duplicate_aliases, analysis.disallowed_columns

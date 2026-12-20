@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Generic, Literal, get_args
 
 from ._ast_utils import (
@@ -27,7 +28,7 @@ from ._ast_utils import (
     parse_single_sql,
     require_sqlglot,
 )
-from .column_scope import analyze_column_scope, visible_ctes_for_table
+from .column_scope import analyze_column_scope_detailed, visible_ctes_for_table
 from .forbidden_functions import (
     FORBIDDEN_FUNCTION_PREFIXES,
     FORBIDDEN_FUNCTIONS,
@@ -109,13 +110,17 @@ _TWO_PART_DIALECTS: frozenset[str] = frozenset({"postgres", "postgresql", "mysql
 class StaticCheckIssue:
     """单条静态校验阻断问题。
 
-    `code` 属于稳定契约（见 `STATIC_CHECK_ERROR_CODES`），`details` 提供可选结构化诊断实体；
-    `message` 为非契约人类可读中文提示。
+    `code` 属于稳定契约（见 `STATIC_CHECK_ERROR_CODES`），`details` 为不可变只读映射，
+    提供可选结构化诊断实体；`message` 为非契约人类可读中文提示。
     """
 
     code: StaticCheckErrorCode
     message: str
     details: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """将 `details` 包装为 `MappingProxyType`，防止调用方就地篡改诊断信息。"""
+        object.__setattr__(self, "details", MappingProxyType(dict(self.details)))
 
 
 @dataclass
@@ -473,7 +478,22 @@ def check_query_static(
             has_column_whitelist = True
     has_column_restriction = bool(blocked) or has_column_whitelist
 
-    bad = sorted(used_columns(tree) & blocked)
+    # 先在临时结果中收集整行引用节点 ID，再统一执行作用域解析并按既有错误码顺序写入 issue
+    whole_row_buf: QueryStaticResult[TMeta] = QueryStaticResult()
+    whole_row_col_ids = (
+        _collect_whole_row_column_ids(tree, pairs, exp, whole_row_buf)
+        if eff_dialect in _WHOLE_ROW_DIALECTS
+        else set()
+    )
+    scope_analysis = analyze_column_scope_detailed(
+        tree,
+        pairs,
+        exp,
+        default_catalog=eff_default_catalog,
+        skip_col_ids=whole_row_col_ids,
+    )
+
+    bad = sorted((used_columns(tree) | set(scope_analysis.root_columns)) & blocked)
     if bad:
         _add_issue(
             result,
@@ -484,11 +504,8 @@ def check_query_static(
     if has_column_restriction and selects_star(tree):
         _add_issue(result, "STAR_PROJECTION_FORBIDDEN", "引用的表存在列访问限制，不能 SELECT *，请显式列出需要的字段")
 
-    whole_row_col_ids = (
-        _collect_whole_row_column_ids(tree, pairs, exp, result)
-        if eff_dialect in _WHOLE_ROW_DIALECTS
-        else set()
-    )
+    result.issues.extend(whole_row_buf.issues)
+    result.problems.extend(whole_row_buf.problems)
 
     if has_column_restriction and any(
         str(j.args.get("method") or j.args.get("kind") or "").upper() == "NATURAL"
@@ -496,13 +513,8 @@ def check_query_static(
     ):
         _add_issue(result, "NATURAL_JOIN_FORBIDDEN", "引用的表存在列访问限制，不能使用 NATURAL JOIN")
 
-    dup_aliases, disallowed_cols = analyze_column_scope(
-        tree,
-        pairs,
-        exp,
-        default_catalog=eff_default_catalog,
-        skip_col_ids=whole_row_col_ids,
-    )
+    dup_aliases = scope_analysis.duplicate_aliases
+    disallowed_cols = scope_analysis.disallowed_columns
     if dup_aliases:
         _add_issue(
             result,

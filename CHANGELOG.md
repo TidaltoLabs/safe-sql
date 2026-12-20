@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.0-rc.3] - 2026-12-21
+
+### 问题修复与发布加固
+- **修复结构体/嵌套列点号访问绕过 `blocked_columns` 与 `columns` 白名单（P1）**：`column_scope.py` 新增 `analyze_column_scope_detailed()`（保留 `analyze_column_scope()` 原二元组返回签名兼容），对 4 段/3 段/2 段列引用在未命中物理表限定时按结构体嵌套路径回退解析至物理根列名（如 `u.ssn_struct.val`、`ssn_struct.val`、`public.users.ssn_struct.val`、`u.ssn_struct.nested.val`），未命中任何祖先别名时按无限定列走白名单 Fail-Closed；`ast_guard.py` 同步将解析出的根列名并入 `blocked_columns` 求交拦截（不误杀合法 `allowed_struct.val` / `u.allowed_struct.val`，也不将表别名误当列名）。
+- **`StaticCheckIssue.details` 只读封装**：在 `__post_init__` 中将 `details` 包装为 `MappingProxyType(dict(self.details))`，防止诊断对象被就地篡改。
+- **发布脚本加固**：`.github/scripts/release_check.py` 收紧 CHANGELOG 节标题正则为精确版本边界，并校验 `src/tidaltolabs/safe_sql/__init__.py` 中 `__version__` 与 Tag 映射 PEP 440 版本一致。
+- 依 `TidaltoLabs/agent-kit` 全生态锁步发版纪律升版至 `1.2.0rc3`（`v1.2.0-rc.3`）。
+
 ## [1.2.0-rc.2] - 2026-12-21
 
 ### 文档与说明
