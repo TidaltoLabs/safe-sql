@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.0] - 2026-12-21
+
+### 正式版切正说明（GA）
+- 经两大生产业务宿主（`huanxi-menagement` 与 `big-data-project`）基于 `v1.2.0-rc.3` 联合复验并签字 **`Go for v1.2.0 GA`**，且通过 `agent-kit` `R07` 终局深度自审与三轮双路红队复审（**`PASS · 0 P0 / 0 P1`**），与 `v1.2.0-rc.3` **零业务逻辑差异**锁步切正发布正式版 `1.2.0`。
+- 汇总 `v1.2.0-rc.1 ~ rc.3` 核心演进：`AllowedTableSpec[TMeta]` / `QueryStaticResult[TMeta]` 泛型元信息透传、`SafeSqlProfile`（零 `sqlglot` 顶层导入与 `pg`/`sr` 别名归一化）、`StaticCheckErrorCode` / `HiddenColumnSkipReason` `Literal` 类型别名说明、封堵 2/3/4 段结构体点号列及 `EXISTS / COUNT (<struct>.*)` 绕过（零误杀）、`StaticCheckIssue.details` 只读 `MappingProxyType` 封装、发布脚本精确边界与 `__version__` 断言。
+
 ## [1.2.0-rc.3] - 2026-12-21
 
 ### 问题修复与发布加固
