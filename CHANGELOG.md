@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.1.0-rc.2] - 2026-12-20
+
+### 新增与改进
+- **`QueryStaticResult.unresolved_tables` 未命中表诊断字段**：在 `check_query_static()` 触发 `TABLE_NOT_ALLOWED` 或 `AMBIGUOUS_TABLE_REFERENCE` 时，不再提前丢弃已匹配信息；先回填已唯一命中的 `referenced_tables`（按 `qualified_name.lower()` 去重排序），并将未命中白名单的表限定名按小写去重排序写入 `unresolved_tables`。
+- **新增并顶层导出 `extract_referenced_tables()`**：支持参数化 SQL 模板（传入 `params_schema` 时自动经 `build_example_values()` + `render_template()` 渲染）或纯 SQL（`params_schema=None`），基于 `parse_single_sql()` + `table_references()` 提取真实物理表限定名（自动剔除合法 CTE），按小写去重排序返回 `tuple[str, ...]`；非两段式方言下支持自动补全 `default_catalog`（`__all__` 更新为 57 项）。
+- **AST 方言简称归一化**：`_ast_utils` 复用 `lexer._DIALECT_ALIASES`，新增 `normalize_dialect_name()` 并在 `normalize_sqlglot_dialect()`、`check_query_static()` 与 `extract_referenced_tables()` 中统一支持 `pg` -> `postgres`、`sr` -> `starrocks` 简称。
+- **锁步升版**：对齐 `TidaltoLabs/agent-kit` 全生态锁步升版至 `1.1.0rc2`（`v1.1.0-rc.2`）。
+
 ## [1.1.0-rc.1] - 2026-12-19
 
 ### 破坏性变更

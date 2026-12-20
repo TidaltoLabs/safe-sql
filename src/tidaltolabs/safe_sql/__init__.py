@@ -9,6 +9,7 @@ from .ast_guard import (
     QueryStaticResult,
     StaticCheckIssue,
     check_query_static,
+    extract_referenced_tables,
     extract_select_physical_columns,
     forbidden_function_calls,
     forbidden_system_variables,
@@ -68,7 +69,7 @@ from .template import (
     validate_template,
 )
 
-__version__ = "1.1.0rc1"
+__version__ = "1.1.0rc2"
 
 __all__ = [
     "ACCESS_ERROR_CODES",
@@ -107,6 +108,7 @@ __all__ = [
     "check_string_chars",
     "coerce_params",
     "dialect_lex_flags",
+    "extract_referenced_tables",
     "extract_select_physical_columns",
     "find_quoted_placeholders",
     "forbidden_function_calls",

@@ -9,12 +9,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from ._ast_utils import (
     AllowedTableSpec,
+    normalize_dialect_name,
     normalize_sqlglot_dialect,
     parse_single_sql,
     require_sqlglot,
@@ -46,6 +47,7 @@ __all__ = [
     "QueryStaticResult",
     "StaticCheckIssue",
     "check_query_static",
+    "extract_referenced_tables",
     "extract_select_physical_columns",
     "forbidden_function_calls",
     "forbidden_system_variables",
@@ -77,6 +79,7 @@ class QueryStaticResult:
     example_sql: str | None = None
     explain_sql: str | None = None
     referenced_tables: list[AllowedTableSpec] = field(default_factory=list)
+    unresolved_tables: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -124,6 +127,43 @@ def table_references(tree: Any) -> list[Any]:
             continue
         refs.append(t)
     return refs
+
+
+def extract_referenced_tables(
+    sql_template: str,
+    params_schema: Mapping[str, Any] | None = None,
+    *,
+    dialect: str = "starrocks",
+    default_catalog: str | None = None,
+) -> tuple[str, ...]:
+    """从参数化 SQL 模板或纯 SQL 中提取真实物理表限定名（自动剔除合法 CTE，小写去重排序）。
+
+    - 传入 `params_schema` 时先通过 `build_example_values` + `render_template` 渲染示例 SQL；
+    - `params_schema` 为 `None` 时直接将 `sql_template` 作为纯 SQL 解析；
+    - 经 `parse_single_sql` 与 `table_references` 提取真实表引用（拒绝表函数与无名表）；
+    - 按 `catalog.db.name` 拼接并转小写；非两段式方言下若 `catalog` 为空且提供 `default_catalog` 则补全。
+    """
+    eff_dialect = normalize_dialect_name(dialect or "starrocks")
+    eff_default_catalog = None if eff_dialect in _TWO_PART_DIALECTS else default_catalog
+    if params_schema is not None:
+        schema_dict = dict(params_schema)
+        sql_text = render_template(
+            sql_template,
+            schema_dict,
+            build_example_values(schema_dict),
+            dialect=eff_dialect,
+        )
+    else:
+        sql_text = sql_template
+    tree = parse_single_sql(sql_text, dialect=eff_dialect)
+    refs = table_references(tree)
+    names: set[str] = set()
+    for ref in refs:
+        catalog = ref.catalog or eff_default_catalog
+        qualified = ".".join(part for part in (catalog, ref.db, ref.name) if part)
+        if qualified:
+            names.add(qualified.lower())
+    return tuple(sorted(names))
 
 
 def used_columns(tree: Any) -> set[str]:
@@ -264,7 +304,7 @@ def check_query_static(
         _add_issue(result, "EMPTY_ALLOWLIST", "未提供允许访问的表清单")
         return result
 
-    eff_dialect = (dialect or "starrocks").strip().lower()
+    eff_dialect = normalize_dialect_name(dialect or "starrocks")
     sqlglot_dialect = normalize_sqlglot_dialect(eff_dialect)
     eff_default_catalog = None if eff_dialect in _TWO_PART_DIALECTS else default_catalog
 
@@ -318,10 +358,13 @@ def check_query_static(
         return result
 
     pairs: list[tuple[Any, AllowedTableSpec]] = []
+    unresolved_set: set[str] = set()
     for ref in refs:
         label = ".".join(p for p in (ref.catalog, ref.db, ref.name) if p)
         hits = match_tables(ref, tables, eff_default_catalog)
         if not hits:
+            if label:
+                unresolved_set.add(label.lower())
             _add_issue(result, "TABLE_NOT_ALLOWED", f"引用了不在允许清单内的表 {label}")
         elif len(hits) > 1:
             names = "、".join(h.qualified_name for h in hits)
@@ -332,13 +375,16 @@ def check_query_static(
             )
         else:
             pairs.append((ref, hits[0]))
-    if not result.ok:
-        return result
 
     referenced_map: dict[str, AllowedTableSpec] = {}
     for _, tbl in pairs:
         referenced_map.setdefault(tbl.qualified_name.lower(), tbl)
     referenced_list = [referenced_map[key] for key in sorted(referenced_map)]
+    # 即使存在未命中或歧义表，也先回填已唯一命中的表与未命中限定名供调用方诊断
+    result.referenced_tables = referenced_list
+    result.unresolved_tables = sorted(unresolved_set)
+    if not result.ok:
+        return result
 
     blocked: set[str] = set()
     has_column_whitelist = False
@@ -418,5 +464,4 @@ def check_query_static(
         ref.set("this", exp.to_identifier(tbl.table, quoted=True))
 
     result.explain_sql = "EXPLAIN " + tree.sql(dialect=sqlglot_dialect)
-    result.referenced_tables = referenced_list
     return result

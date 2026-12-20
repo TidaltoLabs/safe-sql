@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from .lexer import _DIALECT_ALIASES
+
 
 def require_sqlglot() -> tuple[Any, Any]:
     """按需延迟导入 sqlglot 与表达式模块，缺失时返回清晰的引导错误。"""
@@ -18,9 +20,18 @@ def require_sqlglot() -> tuple[Any, Any]:
     return sqlglot, exp
 
 
-def normalize_sqlglot_dialect(dialect: str | None) -> str | None:
-    """将方言名归一化为 sqlglot `read`/`write` 参数（`postgresql`->`postgres`，`ansi`/空串->`None`）。"""
+def normalize_dialect_name(dialect: str | None) -> str:
+    """将方言名（含 `pg`/`sr` 简称）归一化为小写标准名称。"""
     eff = (dialect or "").strip().lower()
+    return _DIALECT_ALIASES.get(eff, eff)
+
+
+def normalize_sqlglot_dialect(dialect: str | None) -> str | None:
+    """将方言名归一化为 sqlglot `read`/`write` 参数。
+
+    支持 `pg`/`postgresql` -> `postgres`、`sr` -> `starrocks`、`ansi`/空串 -> `None`。
+    """
+    eff = normalize_dialect_name(dialect)
     if eff in ("", "ansi"):
         return None
     if eff == "postgresql":

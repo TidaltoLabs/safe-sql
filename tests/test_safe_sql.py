@@ -271,7 +271,7 @@ def test_m01_safe_sql_adversarial_hardening() -> None:
     """验证 M01 安全加固：CTE 作用域遮蔽绕过、ROW/ARRAY(*)、锁子句、NATURAL JOIN、$$ 引号与 IPv6/SQLSTATE 脱敏。"""
     import tidaltolabs.safe_sql as pkg
 
-    assert pkg.__version__ == "1.1.0rc1"
+    assert pkg.__version__ == "1.1.0rc2"
     schema = {
         "type": "object",
         "additionalProperties": False,
@@ -434,15 +434,16 @@ def test_m01_safe_sql_adversarial_hardening() -> None:
 
 
 def test_find_quoted_placeholders_and_clean_exports() -> None:
-    """验证 find_quoted_placeholders 公开导出与词法转义兼容，且 __all__ 恰好 56 个符号且无下划线私有符号。"""
+    """验证 find_quoted_placeholders 公开导出与词法转义兼容，且 __all__ 恰好 57 个符号且无下划线私有符号。"""
     import tidaltolabs.safe_sql as pkg
 
-    assert pkg.__version__ == "1.1.0rc1"
-    assert len(pkg.__all__) == 56
+    assert pkg.__version__ == "1.1.0rc2"
+    assert len(pkg.__all__) == 57
     assert all(not name.startswith("_") or name == "__version__" for name in pkg.__all__)
     assert "find_quoted_placeholders" in pkg.__all__
     assert "AllowedTableSpec" in pkg.__all__
     assert "StaticCheckIssue" in pkg.__all__
+    assert "extract_referenced_tables" in pkg.__all__
     assert "FORBIDDEN_FUNCTIONS" in pkg.__all__
     assert "FORBIDDEN_FUNCTION_PREFIXES" in pkg.__all__
     assert "forbidden_function_calls" in pkg.__all__
@@ -471,3 +472,107 @@ def test_find_quoted_placeholders_and_clean_exports() -> None:
         "in_backtick",
     ]
     assert pkg.find_quoted_placeholders("SELECT #{a} FROM t WHERE name = 'plain'") == []
+
+
+def test_unresolved_tables_and_extract_referenced_tables() -> None:
+    """验证未命中表诊断保留、extract_referenced_tables（CTE 剔除/去重排序/参数模板）与 pg/sr 简称。"""
+    from tidaltolabs.safe_sql import extract_referenced_tables
+
+    schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["org"],
+        "properties": {"org": {"type": "string", "description": "组织", "example": "一厂"}},
+    }
+    tables = _sample_tables()
+
+    # 1. TABLE_NOT_ALLOWED 时同时保留已唯一命中表与小写去重排序的未命中表限定名
+    mixed_res = check_query_static(
+        "SELECT o.id, s.x, s2.y FROM dim_org o "
+        "JOIN Secret_DB.Ghost_Tbl s ON o.id = s.id "
+        "JOIN secret_db.ghost_tbl s2 ON o.id = s2.id "
+        "JOIN other_tbl x ON o.id = x.id "
+        "WHERE o.org_name = #{org}",
+        schema,
+        tables,
+        default_catalog="lakehouse",
+    )
+    assert not mixed_res.ok
+    assert "TABLE_NOT_ALLOWED" in mixed_res.error_codes
+    assert [t.qualified_name for t in mixed_res.referenced_tables] == ["lakehouse.dim.dim_org"]
+    assert mixed_res.unresolved_tables == ["other_tbl", "secret_db.ghost_tbl"]
+
+    # 2. AMBIGUOUS_TABLE_REFERENCE 时同样保留已唯一命中表，歧义表不归入 unresolved_tables
+    ambig_res = check_query_static(
+        "SELECT o.id, d.x FROM dim_org o JOIN dup_tbl d ON o.id = d.id WHERE o.org_name = #{org}",
+        schema,
+        tables,
+        default_catalog="lakehouse",
+    )
+    assert not ambig_res.ok
+    assert ambig_res.error_codes == ["AMBIGUOUS_TABLE_REFERENCE"]
+    assert [t.qualified_name for t in ambig_res.referenced_tables] == ["lakehouse.dim.dim_org"]
+    assert ambig_res.unresolved_tables == []
+
+    # 3. extract_referenced_tables 纯 SQL：自动剔除多层 CTE、多表去重排序并补全 default_catalog
+    pure_sql = (
+        "WITH c1 AS (SELECT id FROM DWS.Orders), "
+        "c2 AS (SELECT c1.id FROM c1 JOIN dim.Dim_Org o ON c1.id = o.id) "
+        "SELECT c2.id FROM c2 "
+        "JOIN dws.orders o2 ON c2.id = o2.id "
+        "JOIN other_cat.ods.Logs l ON c2.id = l.id"
+    )
+    assert extract_referenced_tables(pure_sql, default_catalog="lakehouse") == (
+        "lakehouse.dim.dim_org",
+        "lakehouse.dws.orders",
+        "other_cat.ods.logs",
+    )
+    assert extract_referenced_tables(pure_sql, dialect="sr", default_catalog="lakehouse") == (
+        "lakehouse.dim.dim_org",
+        "lakehouse.dws.orders",
+        "other_cat.ods.logs",
+    )
+
+    # 4. extract_referenced_tables 带参数模板（sr / SR 简称）
+    param_sql = (
+        "WITH filtered AS (SELECT id, org_id FROM dws.Orders WHERE org_name = #{org}) "
+        "SELECT f.id FROM filtered f JOIN dim.org o ON f.org_id = o.id"
+    )
+    assert extract_referenced_tables(param_sql, schema, dialect="SR", default_catalog="lakehouse") == (
+        "lakehouse.dim.org",
+        "lakehouse.dws.orders",
+    )
+
+    # 5. pg / PG 两段式方言简称：不补全 default_catalog，且与 postgres 全称一致
+    pg_sql = (
+        "WITH cte AS (SELECT id FROM Public.Users WHERE name = #{org}) "
+        "SELECT id FROM cte JOIN public.orders o ON cte.id = o.user_id"
+    )
+    expected_pg = ("public.orders", "public.users")
+    assert extract_referenced_tables(pg_sql, schema, dialect="pg", default_catalog="lakehouse") == expected_pg
+    assert extract_referenced_tables(pg_sql, schema, dialect="PG", default_catalog="lakehouse") == expected_pg
+    assert extract_referenced_tables(pg_sql, schema, dialect="postgres", default_catalog="lakehouse") == expected_pg
+
+    # 6. check_query_static 支持 pg / sr 简称
+    pg_tables = [AllowedTableSpec(schema="public", table="users")]
+    pg_check = check_query_static(
+        "SELECT id FROM public.users WHERE name = #{org}",
+        schema,
+        pg_tables,
+        dialect="pg",
+        default_catalog="lakehouse",
+    )
+    assert pg_check.ok
+    assert pg_check.explain_sql is not None
+    assert "lakehouse" not in pg_check.explain_sql
+
+    sr_check = check_query_static(
+        "SELECT id FROM dim_org WHERE name = #{org}",
+        schema,
+        tables,
+        dialect="sr",
+        default_catalog="lakehouse",
+    )
+    assert sr_check.ok
+    assert sr_check.explain_sql is not None
+    assert "`lakehouse`.`dim`.`dim_org`" in sr_check.explain_sql
