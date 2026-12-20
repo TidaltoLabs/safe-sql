@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tidaltolabs-safe-sql"
-version = "1.1.0rc3"
+version = "1.1.0"
 description = "参数化 SQL 模板校验、类型强约束字面量渲染、sqlglot AST 静态沙箱与报错脱敏摘要工具包（跨语言黄金契约底座）"
 readme = "README.md"
 license = "Apache-2.0"
