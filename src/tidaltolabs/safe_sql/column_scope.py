@@ -14,7 +14,7 @@ from .projection_rewrite import is_star_projection
 class _SourceInfo:
     """单个 FROM/JOIN 表源信息（物理表含 `spec`，CTE/派生表含推导输出列名集合或 `None`）。"""
 
-    spec: AllowedTableSpec | None
+    spec: AllowedTableSpec[Any] | None
     derived_columns: frozenset[str] | None
 
 
@@ -187,7 +187,7 @@ def _unwrap_source_node(src_node: Any, exp: Any) -> Any:
 
 def _collect_source_info(
     src_node: Any,
-    ref_to_spec: dict[int, AllowedTableSpec],
+    ref_to_spec: dict[int, AllowedTableSpec[Any]],
     exp: Any,
     cte_cache: dict[int, frozenset[str] | None],
 ) -> tuple[Any, _SourceInfo] | None:
@@ -208,7 +208,7 @@ def _collect_source_info(
 
 
 def _register_table_index(
-    spec: AllowedTableSpec,
+    spec: AllowedTableSpec[Any],
     name_low: str,
     info: _SourceInfo,
     default_catalog: str | None,
@@ -231,7 +231,7 @@ def _register_table_index(
 
 def _build_select_scope(
     sel: Any,
-    ref_to_spec: dict[int, AllowedTableSpec],
+    ref_to_spec: dict[int, AllowedTableSpec[Any]],
     exp: Any,
     *,
     default_catalog: str | None = None,
@@ -390,7 +390,7 @@ def _check_unqualified_sources_allow(sources: Sequence[_SourceInfo], col_low: st
 
 def analyze_column_scope(
     tree: Any,
-    pairs: Sequence[tuple[Any, AllowedTableSpec]],
+    pairs: Sequence[tuple[Any, AllowedTableSpec[Any]]],
     exp: Any,
     *,
     default_catalog: str | None = None,
@@ -400,7 +400,7 @@ def analyze_column_scope(
 
     返回值：`(duplicate_aliases, disallowed_columns)`（均已去重排序）。
     """
-    ref_to_spec: dict[int, AllowedTableSpec] = {id(ref): spec for ref, spec in pairs}
+    ref_to_spec: dict[int, AllowedTableSpec[Any]] = {id(ref): spec for ref, spec in pairs}
     cte_cache: dict[int, frozenset[str] | None] = {}
     scope_cache: dict[int, _ScopeData] = {}
     duplicate_aliases: set[str] = set()

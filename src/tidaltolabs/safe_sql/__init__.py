@@ -3,10 +3,14 @@
 from .ast_guard import (
     FORBIDDEN_FUNCTION_PREFIXES,
     FORBIDDEN_FUNCTIONS,
+    HIDDEN_COLUMN_SKIP_REASONS,
+    STATIC_CHECK_ERROR_CODES,
     AllowedTableSpec,
     HiddenColumnInjectionResult,
+    HiddenColumnSkipReason,
     HiddenColumnSpec,
     QueryStaticResult,
+    StaticCheckErrorCode,
     StaticCheckIssue,
     check_query_static,
     extract_referenced_tables,
@@ -37,6 +41,7 @@ from .limit_strip import (
     strip_top_level_limit,
     strip_trailing_sql_comments,
 )
+from .profile import SafeSqlProfile
 from .schema import (
     DEFAULT_MAX_LENGTH,
     FLOAT_ABS_MAX,
@@ -69,7 +74,7 @@ from .template import (
     validate_template,
 )
 
-__version__ = "1.1.0"
+__version__ = "1.2.0rc1"
 
 __all__ = [
     "ACCESS_ERROR_CODES",
@@ -83,7 +88,9 @@ __all__ = [
     "FORBIDDEN_FUNCTION_PREFIXES",
     "FORBIDDEN_TEMPLATE_TOKENS",
     "FORBIDDEN_VALUE_TOKENS",
+    "HIDDEN_COLUMN_SKIP_REASONS",
     "HiddenColumnInjectionResult",
+    "HiddenColumnSkipReason",
     "HiddenColumnSpec",
     "INT64_MAX",
     "INT64_MIN",
@@ -97,7 +104,10 @@ __all__ = [
     "PLACEHOLDER_RE",
     "PROP_KEYS",
     "QueryStaticResult",
+    "STATIC_CHECK_ERROR_CODES",
+    "SafeSqlProfile",
     "SqlToken",
+    "StaticCheckErrorCode",
     "StaticCheckIssue",
     "TOP_KEYS",
     "TopLevelLimitScan",

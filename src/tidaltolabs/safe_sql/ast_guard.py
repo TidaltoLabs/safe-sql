@@ -5,16 +5,23 @@
 - `forbidden_functions`：禁用函数、动态列投影、`SET`/DML/DDL 节点与 MySQL 系统变量拦截；
 - `column_scope`：表引用提取、CTE 可见性、重复表别名 fail-closed 与作用域感知列白名单；
 - `projection_rewrite`：SELECT 物理列提取与条件性隐藏物理列安全注入。
+
+契约边界说明：
+- `QueryStaticResult.error_codes` 与 `StaticCheckIssue.code`（全集见 `STATIC_CHECK_ERROR_CODES` /
+  `StaticCheckErrorCode`）属于稳定机器契约，下游测试与业务分支应优先断言错误码及 `issue.details`；
+- `StaticCheckIssue.message` 与 `QueryStaticResult.problems` 仅用于人类可读诊断提示，不构成稳定契约，
+  后续小版本可能调整措辞。
 """
 
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Generic, Literal, get_args
 
 from ._ast_utils import (
     AllowedTableSpec,
+    TMeta,
     normalize_dialect_name,
     normalize_sqlglot_dialect,
     parse_single_sql,
@@ -30,7 +37,9 @@ from .forbidden_functions import (
     has_dynamic_columns,
 )
 from .projection_rewrite import (
+    HIDDEN_COLUMN_SKIP_REASONS,
     HiddenColumnInjectionResult,
+    HiddenColumnSkipReason,
     HiddenColumnSpec,
     extract_select_physical_columns,
     inject_hidden_select_columns,
@@ -38,13 +47,44 @@ from .projection_rewrite import (
 from .schema import build_example_values, validate_params_schema
 from .template import render_template, validate_template
 
+StaticCheckErrorCode = Literal[
+    "INVALID_PARAMS_SCHEMA",
+    "INVALID_TEMPLATE",
+    "EMPTY_ALLOWLIST",
+    "TEMPLATE_RENDER_FAILED",
+    "SQL_PARSE_FAILED",
+    "NON_QUERY_STATEMENT",
+    "FORBIDDEN_SQL_CLAUSE",
+    "NESTED_WITH_FORBIDDEN",
+    "DYNAMIC_COLUMN_PROJECTION",
+    "FORBIDDEN_FUNCTION",
+    "SYSTEM_VARIABLE_FORBIDDEN",
+    "UNSUPPORTED_TABLE_REFERENCE",
+    "NO_TABLE_REFERENCE",
+    "TABLE_NOT_ALLOWED",
+    "AMBIGUOUS_TABLE_REFERENCE",
+    "WHOLE_ROW_REFERENCE_FORBIDDEN",
+    "BLOCKED_COLUMN",
+    "STAR_PROJECTION_FORBIDDEN",
+    "NATURAL_JOIN_FORBIDDEN",
+    "DUPLICATE_TABLE_ALIAS",
+    "COLUMN_NOT_ALLOWED",
+    "MISSING_TABLE_SCHEMA",
+]
+
+STATIC_CHECK_ERROR_CODES: frozenset[str] = frozenset(get_args(StaticCheckErrorCode))
+
 __all__ = [
     "AllowedTableSpec",
     "FORBIDDEN_FUNCTIONS",
     "FORBIDDEN_FUNCTION_PREFIXES",
+    "HIDDEN_COLUMN_SKIP_REASONS",
     "HiddenColumnInjectionResult",
+    "HiddenColumnSkipReason",
     "HiddenColumnSpec",
     "QueryStaticResult",
+    "STATIC_CHECK_ERROR_CODES",
+    "StaticCheckErrorCode",
     "StaticCheckIssue",
     "check_query_static",
     "extract_referenced_tables",
@@ -64,21 +104,26 @@ _TWO_PART_DIALECTS: frozenset[str] = frozenset({"postgres", "postgresql", "mysql
 
 @dataclass(frozen=True, slots=True)
 class StaticCheckIssue:
-    """单条静态校验阻断问题（含稳定错误码与中性中文说明）。"""
+    """单条静态校验阻断问题。
 
-    code: str
+    `code` 属于稳定契约（见 `STATIC_CHECK_ERROR_CODES`），`details` 提供可选结构化诊断实体；
+    `message` 为非契约人类可读中文提示。
+    """
+
+    code: StaticCheckErrorCode
     message: str
+    details: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass
-class QueryStaticResult:
-    """参数化查询完整静态校验结果。"""
+class QueryStaticResult(Generic[TMeta]):
+    """参数化查询完整静态校验结果（保留 `AllowedTableSpec[TMeta]` 泛型元信息透传）。"""
 
     problems: list[str] = field(default_factory=list)
     issues: list[StaticCheckIssue] = field(default_factory=list)
     example_sql: str | None = None
     explain_sql: str | None = None
-    referenced_tables: list[AllowedTableSpec] = field(default_factory=list)
+    referenced_tables: list[AllowedTableSpec[TMeta]] = field(default_factory=list)
     unresolved_tables: list[str] = field(default_factory=list)
 
     @property
@@ -92,9 +137,16 @@ class QueryStaticResult:
         return [item.code for item in self.issues]
 
 
-def _add_issue(result: QueryStaticResult, code: str, message: str) -> None:
+def _add_issue(
+    result: QueryStaticResult[Any],
+    code: StaticCheckErrorCode,
+    message: str,
+    *,
+    details: Mapping[str, Any] | None = None,
+) -> None:
     """同步写入结构化 issue 与人类可读 problems，保持两字段严格一致。"""
-    result.issues.append(StaticCheckIssue(code=code, message=message))
+    payload = dict(details) if details is not None else {}
+    result.issues.append(StaticCheckIssue(code=code, message=message, details=payload))
     result.problems.append(message)
 
 
@@ -206,14 +258,14 @@ def selects_star(tree: Any) -> bool:
 
 def match_tables(
     ref: Any,
-    tables: Sequence[AllowedTableSpec],
+    tables: Sequence[AllowedTableSpec[TMeta]],
     default_catalog: str | None,
-) -> list[AllowedTableSpec]:
-    """将 AST 表引用节点匹配至允许访问的 `AllowedTableSpec` 列表。"""
+) -> list[AllowedTableSpec[TMeta]]:
+    """将 AST 表引用节点匹配至允许访问的 `AllowedTableSpec` 列表（保留泛型元信息）。"""
     name = str(ref.name).lower()
     db = str(ref.db).lower() if ref.db else None
     catalog = str(ref.catalog).lower() if ref.catalog else None
-    hits: list[AllowedTableSpec] = []
+    hits: list[AllowedTableSpec[TMeta]] = []
     for t in tables:
         if name != t.table.lower():
             continue
@@ -228,9 +280,9 @@ def match_tables(
 
 def _collect_whole_row_column_ids(
     tree: Any,
-    pairs: Sequence[tuple[Any, AllowedTableSpec]],
+    pairs: Sequence[tuple[Any, AllowedTableSpec[Any]]],
     exp: Any,
-    result: QueryStaticResult,
+    result: QueryStaticResult[Any],
 ) -> set[int]:
     """在 PostgreSQL / DuckDB 下拦截受控表的 1/2/3 段整行引用（不豁免别名碰撞或 EXISTS）。"""
     whole_row_col_ids: set[int] = set()
@@ -268,6 +320,7 @@ def _collect_whole_row_column_ids(
                     result,
                     "WHOLE_ROW_REFERENCE_FORBIDDEN",
                     f"引用的表存在列访问限制，禁止整行引用 `{whole_label}`，请显式列出需要的字段",
+                    details={"columns": [whole_label]},
                 )
                 reported_whole = True
     return whole_row_col_ids
@@ -276,13 +329,13 @@ def _collect_whole_row_column_ids(
 def check_query_static(
     sql_template: Any,
     params_schema: Any,
-    tables: Sequence[AllowedTableSpec],
+    tables: Sequence[AllowedTableSpec[TMeta]],
     *,
     dialect: str = "starrocks",
     default_catalog: str | None = None,
     require_schema: bool = False,
     extra_forbidden_functions: Collection[str] = (),
-) -> QueryStaticResult:
+) -> QueryStaticResult[TMeta]:
     """对参数化查询执行端到端静态校验并生成全限定 `EXPLAIN` SQL。
 
     校验链路：Schema 校验 -> SQL 模板校验 -> 方言感知示例渲染 -> sqlglot 单句只读 AST 检查 ->
@@ -293,7 +346,7 @@ def check_query_static(
     时，会保守触发 `WHOLE_ROW_REFERENCE_FORBIDDEN`（可改写为 `SELECT s.status FROM public.status s` 规避）。
     """
     _, exp = require_sqlglot()
-    result = QueryStaticResult()
+    result: QueryStaticResult[TMeta] = QueryStaticResult()
     for msg in validate_params_schema(params_schema):
         _add_issue(result, "INVALID_PARAMS_SCHEMA", msg)
     for msg in validate_template(sql_template, params_schema):
@@ -326,7 +379,13 @@ def check_query_static(
         _add_issue(result, "SQL_PARSE_FAILED", f"SQL 无法解析：{_first_line(e)}")
         return result
     if not isinstance(tree, exp.Query):
-        _add_issue(result, "NON_QUERY_STATEMENT", f"仅允许查询语句（SELECT / WITH），当前是 {tree.key.upper()}")
+        stmt_key = tree.key.upper()
+        _add_issue(
+            result,
+            "NON_QUERY_STATEMENT",
+            f"仅允许查询语句（SELECT / WITH），当前是 {stmt_key}",
+            details={"statement": stmt_key},
+        )
         return result
 
     if any(True for _ in tree.find_all(*dml_node_types(exp))):
@@ -341,10 +400,20 @@ def check_query_static(
         _add_issue(result, "DYNAMIC_COLUMN_PROJECTION", "禁止使用动态列投影（如 COLUMNS(...)），请显式列出需要的字段")
     bad_funcs = forbidden_function_calls(tree, extra_forbidden=extra_forbidden_functions)
     if bad_funcs:
-        _add_issue(result, "FORBIDDEN_FUNCTION", f"调用了被禁用的函数 {'、'.join(bad_funcs)}")
+        _add_issue(
+            result,
+            "FORBIDDEN_FUNCTION",
+            f"调用了被禁用的函数 {'、'.join(bad_funcs)}",
+            details={"functions": bad_funcs},
+        )
     bad_sysvars = forbidden_system_variables(tree)
     if bad_sysvars:
-        _add_issue(result, "SYSTEM_VARIABLE_FORBIDDEN", f"禁止访问或修改系统变量 {'、'.join(bad_sysvars)}")
+        _add_issue(
+            result,
+            "SYSTEM_VARIABLE_FORBIDDEN",
+            f"禁止访问或修改系统变量 {'、'.join(bad_sysvars)}",
+            details={"variables": bad_sysvars},
+        )
     if not result.ok:
         return result
 
@@ -357,7 +426,7 @@ def check_query_static(
         _add_issue(result, "NO_TABLE_REFERENCE", "查询至少要引用允许清单内的一张表")
         return result
 
-    pairs: list[tuple[Any, AllowedTableSpec]] = []
+    pairs: list[tuple[Any, AllowedTableSpec[TMeta]]] = []
     unresolved_set: set[str] = set()
     for ref in refs:
         label = ".".join(p for p in (ref.catalog, ref.db, ref.name) if p)
@@ -365,18 +434,25 @@ def check_query_static(
         if not hits:
             if label:
                 unresolved_set.add(label.lower())
-            _add_issue(result, "TABLE_NOT_ALLOWED", f"引用了不在允许清单内的表 {label}")
+            _add_issue(
+                result,
+                "TABLE_NOT_ALLOWED",
+                f"引用了不在允许清单内的表 {label}",
+                details={"tables": [label] if label else []},
+            )
         elif len(hits) > 1:
-            names = "、".join(h.qualified_name for h in hits)
+            candidate_names = [h.qualified_name for h in hits]
+            names = "、".join(candidate_names)
             _add_issue(
                 result,
                 "AMBIGUOUS_TABLE_REFERENCE",
                 f"表引用 {label} 有歧义（匹配到 {names}），请补充目录或库名全限定",
+                details={"tables": [label] if label else [], "candidates": candidate_names},
             )
         else:
             pairs.append((ref, hits[0]))
 
-    referenced_map: dict[str, AllowedTableSpec] = {}
+    referenced_map: dict[str, AllowedTableSpec[TMeta]] = {}
     for _, tbl in pairs:
         referenced_map.setdefault(tbl.qualified_name.lower(), tbl)
     referenced_list = [referenced_map[key] for key in sorted(referenced_map)]
@@ -396,7 +472,12 @@ def check_query_static(
 
     bad = sorted(used_columns(tree) & blocked)
     if bad:
-        _add_issue(result, "BLOCKED_COLUMN", f"引用了被禁用的列 {'、'.join(bad)}，禁止查询这些列")
+        _add_issue(
+            result,
+            "BLOCKED_COLUMN",
+            f"引用了被禁用的列 {'、'.join(bad)}，禁止查询这些列",
+            details={"columns": bad},
+        )
     if has_column_restriction and selects_star(tree):
         _add_issue(result, "STAR_PROJECTION_FORBIDDEN", "引用的表存在列访问限制，不能 SELECT *，请显式列出需要的字段")
 
@@ -424,12 +505,14 @@ def check_query_static(
             result,
             "DUPLICATE_TABLE_ALIAS",
             f"同一查询作用域内存在重复或模糊的表别名 {'、'.join(dup_aliases)}，请为每个表源指定唯一别名",
+            details={"aliases": dup_aliases},
         )
     if disallowed_cols:
         _add_issue(
             result,
             "COLUMN_NOT_ALLOWED",
             f"引用了不在允许列白名单内的列 {'、'.join(disallowed_cols)}，请仅引用授权字段",
+            details={"columns": disallowed_cols},
         )
 
     missing_schema_tables: set[str] = set()
@@ -438,10 +521,12 @@ def check_query_static(
         if not tbl.schema and (require_schema or bool(eff_cat)):
             missing_schema_tables.add(tbl.table)
     if missing_schema_tables:
+        sorted_missing = sorted(missing_schema_tables)
         _add_issue(
             result,
             "MISSING_TABLE_SCHEMA",
-            f"表 {'、'.join(sorted(missing_schema_tables))} 缺少 schema 信息，无法生成全限定名",
+            f"表 {'、'.join(sorted_missing)} 缺少 schema 信息，无法生成全限定名",
+            details={"tables": sorted_missing},
         )
 
     if not result.ok:

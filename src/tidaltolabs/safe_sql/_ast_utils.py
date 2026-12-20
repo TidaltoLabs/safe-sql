@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Generic
 
-from .lexer import _DIALECT_ALIASES
+from .lexer import normalize_dialect_alias
+
+if TYPE_CHECKING:
+    from typing_extensions import TypeVar as _TypeVar
+
+    # 兼容 Python 3.10~3.12：静态分析期赋予 PEP 696 默认类型 Any，保障未传 meta 的 1.x 调用方零 strict 破坏
+    TMeta = _TypeVar("TMeta", default=Any)
+else:
+    from typing import TypeVar
+
+    TMeta = TypeVar("TMeta")
 
 
 def require_sqlglot() -> tuple[Any, Any]:
@@ -22,8 +32,7 @@ def require_sqlglot() -> tuple[Any, Any]:
 
 def normalize_dialect_name(dialect: str | None) -> str:
     """将方言名（含 `pg`/`sr` 简称）归一化为小写标准名称。"""
-    eff = (dialect or "").strip().lower()
-    return _DIALECT_ALIASES.get(eff, eff)
+    return normalize_dialect_alias(dialect)
 
 
 def normalize_sqlglot_dialect(dialect: str | None) -> str | None:
@@ -48,15 +57,17 @@ def parse_single_sql(sql: str, *, dialect: str | None = "starrocks") -> Any:
     return stmts[0]
 
 
-@dataclass(frozen=True, slots=True)
-class AllowedTableSpec:
-    """允许访问的物理表静态规格（纯 SQL 语义，不耦合业务宿主字段）。"""
+# 注意：Python 3.10 下 Generic 与 slots=True 组合会触发 TypeError（bpo-46404），故不启用 slots。
+@dataclass(frozen=True)
+class AllowedTableSpec(Generic[TMeta]):
+    """允许访问的物理表静态规格（纯 SQL 语义，不耦合业务宿主字段，支持 `meta` 透传元信息）。"""
 
     schema: str | None
     table: str
     columns: frozenset[str] = frozenset()
     blocked_columns: frozenset[str] = frozenset()
     catalog: str | None = None
+    meta: TMeta | None = field(default=None, compare=False, hash=False)
 
     @property
     def qualified_name(self) -> str:

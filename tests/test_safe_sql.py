@@ -271,7 +271,7 @@ def test_m01_safe_sql_adversarial_hardening() -> None:
     """验证 M01 安全加固：CTE 作用域遮蔽绕过、ROW/ARRAY(*)、锁子句、NATURAL JOIN、$$ 引号与 IPv6/SQLSTATE 脱敏。"""
     import tidaltolabs.safe_sql as pkg
 
-    assert pkg.__version__ == "1.1.0"
+    assert pkg.__version__ == "1.2.0rc1"
     schema = {
         "type": "object",
         "additionalProperties": False,
@@ -434,15 +434,20 @@ def test_m01_safe_sql_adversarial_hardening() -> None:
 
 
 def test_find_quoted_placeholders_and_clean_exports() -> None:
-    """验证 find_quoted_placeholders 公开导出与词法转义兼容，且 __all__ 恰好 57 个符号且无下划线私有符号。"""
+    """验证 find_quoted_placeholders 公开导出与词法转义兼容，且 __all__ 恰好 62 个符号且无下划线私有符号。"""
     import tidaltolabs.safe_sql as pkg
 
-    assert pkg.__version__ == "1.1.0"
-    assert len(pkg.__all__) == 57
+    assert pkg.__version__ == "1.2.0rc1"
+    assert len(pkg.__all__) == 62
     assert all(not name.startswith("_") or name == "__version__" for name in pkg.__all__)
     assert "find_quoted_placeholders" in pkg.__all__
     assert "AllowedTableSpec" in pkg.__all__
     assert "StaticCheckIssue" in pkg.__all__
+    assert "StaticCheckErrorCode" in pkg.__all__
+    assert "STATIC_CHECK_ERROR_CODES" in pkg.__all__
+    assert "HiddenColumnSkipReason" in pkg.__all__
+    assert "HIDDEN_COLUMN_SKIP_REASONS" in pkg.__all__
+    assert "SafeSqlProfile" in pkg.__all__
     assert "extract_referenced_tables" in pkg.__all__
     assert "FORBIDDEN_FUNCTIONS" in pkg.__all__
     assert "FORBIDDEN_FUNCTION_PREFIXES" in pkg.__all__

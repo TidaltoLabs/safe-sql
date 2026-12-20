@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.0-rc.1] - 2026-12-20
+
+### 新增与改进
+- **`AllowedTableSpec[TMeta]` 与 `QueryStaticResult[TMeta]` 泛型元信息透传**：`_ast_utils.AllowedTableSpec` 改为 `Generic[TMeta]`（移除 `slots=True` 以规避 Python 3.10 bpo-46404 `Generic + slots` 崩溃），新增 `meta: TMeta | None = field(default=None, compare=False, hash=False)`（`dict` 等不可哈希元信息可安全放入 `set`/`dict` 键且不参与 SQL 语义比较与校验）；`match_tables()`、`check_query_static()` 与 `QueryStaticResult.referenced_tables` 全链路保留 `TMeta` 泛型穿透与对象原样返回（`res.referenced_tables[0] is spec`）；`column_scope.py` 等内部模块标注为 `AllowedTableSpec[Any]` 以通过 `mypy --strict`。
+- **新增不可变策略配置对象 `SafeSqlProfile`（顶层导出）**：新增 `profile.py`（严禁顶层 `import sqlglot`，无 `[ast]` 扩展环境零报错导入），构造时复用零依赖 `lexer.normalize_dialect_alias()` 归一化方言简称（`pg -> postgres`、`sr -> starrocks`），并绑定转发全部 12 个接收 `dialect`/`default_catalog` 的顶层函数（均支持当次调用显式参数覆盖 Profile 默认值，含显式传入 `default_catalog=None`）。
+- **稳定错误码/原因码契约与结构化 `StaticCheckIssue.details`**：
+  - 公开导出 `StaticCheckErrorCode`（`Literal[...]` 覆盖全部 22 个稳定错误码）、`STATIC_CHECK_ERROR_CODES: frozenset[str]`、`HiddenColumnSkipReason`（`Literal[...]` 覆盖全部 14 个原因码）与 `HIDDEN_COLUMN_SKIP_REASONS: frozenset[str]`（`__all__` 更新为 62 项）；
+  - `StaticCheckIssue` 新增可选默认字段 `details: Mapping[str, Any] = field(default_factory=dict)`（保持两参构造 100% 向后兼容），在非查询语句、禁用函数、系统变量、表越权/歧义、整行引用、禁用列、重复别名、非授权列与缺 schema 拦截处填入结构化诊断实体；
+  - 在 `ast_guard.py` 与 `README.md` 明确契约边界：`error_codes` / `StaticCheckIssue.code` 为稳定契约，`message` / `problems` 为非契约人类可读文案。
+- **测试增强**：在 `tests/test_property_fuzz.py` 新增 `iter_sql_tokens` 6 方言无损拼接属性测试；新增 `tests/test_v12_features.py` 覆盖泛型元信息透传、`SafeSqlProfile` 零 `sqlglot` 导入与全部 12 绑定方法覆盖优先级、`pg` 布尔渲染归一化以及错误码/原因码契约与 `details` 断言。
+
+### 修复
+- **修复 P1（`pg` 方言布尔字面量渲染分裂）**：从 `lexer.py` 抽出零 `sqlglot` 依赖公共函数 `normalize_dialect_alias()`，在 `template.py` 的 `render_literal()` / `render_template()`、`_ast_utils.py` 与 `profile.py` 中统一复用，修复 `dialect="pg"` 时 `check_query_static` 输出 `TRUE`/`FALSE` 而运行期 `render_template` 输出 `1`/`0` 的不一致缺陷。
+
 ## [1.1.0] - 2026-12-20
 
 ### 正式版发布（GA）

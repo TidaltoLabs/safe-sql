@@ -49,6 +49,12 @@ _NESTED_BLOCK_COMMENT_DIALECTS: frozenset[str] = frozenset({"postgres", "postgre
 _DIALECT_ALIASES: dict[str, str] = {"pg": "postgres", "sr": "starrocks"}
 
 
+def normalize_dialect_alias(dialect: str | None) -> str:
+    """将方言名（含 `pg`/`sr` 简称）去空白、转小写并归一化为标准方言名（零第三方依赖）。"""
+    eff = (dialect or "").strip().lower()
+    return _DIALECT_ALIASES.get(eff, eff)
+
+
 @dataclass(frozen=True, slots=True)
 class SqlToken:
     """单个 SQL 词法单元（保留原始文本切片、字符偏移 `[start, end)` 与闭合状态）。"""
@@ -84,8 +90,7 @@ def dialect_lex_flags(
     nested_block_comment: bool | None = None,
 ) -> DialectLexFlags:
     """根据 SQL 方言及可选显式覆写开关返回词法特性配置。"""
-    raw = (dialect or "ansi").strip().lower()
-    eff = _DIALECT_ALIASES.get(raw, raw)
+    eff = normalize_dialect_alias(dialect or "ansi")
     return DialectLexFlags(
         backslash_escape=(eff in _BACKSLASH_ESCAPE_DIALECTS) if backslash_escape is None else backslash_escape,
         hash_comment=(eff in _HASH_COMMENT_DIALECTS) if hash_comment is None else hash_comment,

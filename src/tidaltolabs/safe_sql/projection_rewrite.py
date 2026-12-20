@@ -10,10 +10,29 @@ from __future__ import annotations
 import re
 from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal, get_args
 
 from ._ast_utils import normalize_sqlglot_dialect, parse_single_sql, require_sqlglot
 from .forbidden_functions import is_dynamic_column_node
+
+HiddenColumnSkipReason = Literal[
+    "EMPTY_INPUT",
+    "NO_USABLE_COLUMNS",
+    "PARSE_FAILED",
+    "NOT_PLAIN_SELECT",
+    "UNSUPPORTED_SELECT_CLAUSE",
+    "NO_FROM",
+    "NON_TABLE_FROM",
+    "DRIVER_TABLE_MISMATCH",
+    "UNSAFE_JOIN",
+    "EMPTY_PROJECTION",
+    "SELECTS_STAR",
+    "HAS_AGG_OR_WINDOW",
+    "ALREADY_SATISFIED_OR_UNAVAILABLE",
+    "REPARSE_VALIDATION_FAILED",
+]
+
+HIDDEN_COLUMN_SKIP_REASONS: frozenset[str] = frozenset(get_args(HiddenColumnSkipReason))
 
 _SAFE_ALIAS_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _EXTRA_AGG_FUNC_NAMES: frozenset[str] = frozenset(
@@ -148,14 +167,14 @@ class HiddenColumnInjectionResult:
     sql: str
     injected_aliases: tuple[str, ...] = ()
     injected_mapping: dict[str, str] = field(default_factory=dict)
-    skipped_reason: str | None = None
+    skipped_reason: HiddenColumnSkipReason | None = None
 
 
 def _resolve_join_safe_qualifier(
     from_table: Any,
     joins: Sequence[Any],
     exp: Any,
-) -> tuple[Any | None, str | None]:
+) -> tuple[Any | None, HiddenColumnSkipReason | None]:
     """计算驱动表安全列限定符，或在发现派生表、自连接及同名冲突时阻断注入。"""
     alias_node = from_table.args.get("alias")
     explicit_alias = (

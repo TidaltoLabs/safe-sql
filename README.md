@@ -107,6 +107,24 @@ inj = inject_hidden_select_columns(
 )
 ```
 
+## 稳定错误码与原因码契约
+
+- **稳定机器契约**：`QueryStaticResult.error_codes`、`StaticCheckIssue.code`（全集见 `STATIC_CHECK_ERROR_CODES` / `StaticCheckErrorCode`，共 22 项）以及 `HiddenColumnInjectionResult.skipped_reason`（全集见 `HIDDEN_COLUMN_SKIP_REASONS` / `HiddenColumnSkipReason`，共 14 项）构成稳定契约；
+- **非契约人类可读文案**：`StaticCheckIssue.message` 与 `QueryStaticResult.problems` 仅用于面向开发者/用户的中文诊断提示，不构成稳定契约，后续版本可能调整措辞；
+- **结构化诊断实体**：`StaticCheckIssue.details` 在涉及表/列/函数/系统变量/别名拦截时提供结构化映射（如 `{"tables": [...]}`、`{"columns": [...]}`、`{"functions": [...]}`），保持 `StaticCheckIssue(code, message)` 两参构造向后兼容。
+
+推荐断言范式（不要匹配中文 `message` 文案）：
+
+```python
+from tidaltolabs.safe_sql import STATIC_CHECK_ERROR_CODES
+
+assert not res.ok
+assert "TABLE_NOT_ALLOWED" in res.error_codes
+assert set(res.error_codes) <= STATIC_CHECK_ERROR_CODES
+table_issue = next(it for it in res.issues if it.code == "TABLE_NOT_ALLOWED")
+assert "secret_db.ghost_tbl" in table_issue.details["tables"]
+```
+
 ## 文档导航
 
 | 文档 | 内容摘要 | 适用读者 |

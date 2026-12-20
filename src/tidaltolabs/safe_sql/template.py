@@ -10,7 +10,7 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from .lexer import iter_sql_tokens
+from .lexer import iter_sql_tokens, normalize_dialect_alias
 from .schema import (
     FLOAT_ABS_MAX,
     FLOAT_ABS_MIN,
@@ -138,7 +138,7 @@ def render_literal(value: Any, ptype: str, *, dialect: str | None = None) -> str
     if ptype == "boolean":
         if not isinstance(value, bool):
             raise ValueError(f"布尔参数必须是布尔值，收到 {value!r}")
-        eff_dialect = (dialect or "").strip().lower()
+        eff_dialect = normalize_dialect_alias(dialect)
         if eff_dialect in _BOOLEAN_KEYWORD_DIALECTS:
             return "TRUE" if value else "FALSE"
         return "1" if value else "0"
@@ -192,8 +192,9 @@ def render_template(
     if problems:
         raise ValueError("SQL 模板无效：" + "；".join(problems))
     typed = coerce_params(params_schema, values)
+    eff_dialect = normalize_dialect_alias(dialect) if dialect is not None else None
     properties: dict[str, Any] = params_schema.get("properties") or {}
     return PLACEHOLDER_RE.sub(
-        lambda m: render_literal(typed[m.group(1)], properties[m.group(1)]["type"], dialect=dialect),
+        lambda m: render_literal(typed[m.group(1)], properties[m.group(1)]["type"], dialect=eff_dialect),
         sql_template,
     )

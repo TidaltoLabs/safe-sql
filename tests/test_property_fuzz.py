@@ -16,6 +16,7 @@ from tidaltolabs.safe_sql import (
     FORBIDDEN_VALUE_TOKENS,
     INT64_MAX,
     INT64_MIN,
+    iter_sql_tokens,
     render_literal,
     scan_top_level_order_and_limit,
     strip_top_level_limit,
@@ -133,3 +134,16 @@ def test_validate_template_rejects_quoted_and_dollar_wrapped_placeholders(param_
     }
     assert any("引号" in e for e in validate_template(f"SELECT id FROM t WHERE c = '#{{{param_name}}}'", schema))
     assert any("美元引号" in e for e in validate_template(f"SELECT id FROM t WHERE c = $$#{{{param_name}}}$$", schema))
+
+
+@settings(max_examples=100, deadline=None)
+@given(
+    sql=st.text(
+        alphabet="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_'\"`[]$/*-#;\r\n\t ()=,.:\\中",
+        max_size=100,
+    ),
+    dialect=st.sampled_from(["ansi", "postgres", "mysql", "starrocks", "sqlite", "duckdb"]),
+)
+def test_iter_sql_tokens_lossless_concat_multidialect(sql: str, dialect: str) -> None:
+    """属性测试：任意输入在 6 大主流方言下经 iter_sql_tokens 切分后无损拼接必须严格还原原串。"""
+    assert "".join(tok.text for tok in iter_sql_tokens(sql, dialect=dialect)) == sql
