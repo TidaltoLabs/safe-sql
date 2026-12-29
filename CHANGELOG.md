@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.0-rc.1] - 2026-12-29
+
+### 测试与版本同步
+- 补充只读契约边界测试（`test_m44_contract_boundary.py`），验证零 `sqlglot` 顶层导入与严格公开面。
+- 依 `TidaltoLabs/agent-kit` 全 9 仓 / 13 包严格锁步纪律，预发布对齐 `v1.3.0-rc.1`（PEP 440 `1.3.0rc1`）。
+
 ## [1.2.0] - 2026-12-21
 
 ### 正式版切正说明（GA）
