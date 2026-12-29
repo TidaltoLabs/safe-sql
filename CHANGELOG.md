@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.0] - 2026-12-29
+
+### 正式版切正说明（GA）
+- 依 `TidaltoLabs/agent-kit` 全 9 仓锁步纪律，由 `v1.3.0-rc.2` 锁步切正发布正式版 `v1.3.0` GA（PEP 440 `1.3.0`）。
+- 纯净兼容基线确认，与 `v1.3.0-rc.2` 无功能代码变更。
+
 ## [1.3.0-rc.2] - 2026-12-29
 
 ### 版本同步
