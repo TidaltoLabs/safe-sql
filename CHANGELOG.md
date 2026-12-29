@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.2] - 2026-12-30
+
+### 变更
+- 全 9 仓锁步升版至 `1.3.2`（无功能代码改动）。
+
 ## [1.3.1] - 2026-12-30
 
 ### 版本同步
