@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.0-rc.2] - 2026-12-29
+
+### 版本同步
+- 依 `TidaltoLabs/agent-kit` 全 9 仓锁步纪律，预发布对齐 `v1.3.0-rc.2`（PEP 440 `1.3.0rc2`），本仓无功能代码变更。
+
 ## [1.3.0-rc.1] - 2026-12-29
 
 ### 测试与版本同步
