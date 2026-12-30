@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.4.0] - 2026-12-30
+
+### 变更
+- 锁步统一升版至 `v1.4.0`（本仓功能无改动、零破坏兼容）。
+
 ## [1.3.2] - 2026-12-30
 
 ### 变更
