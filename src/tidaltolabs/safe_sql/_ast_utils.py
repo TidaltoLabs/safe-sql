@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Generic
 
-from .lexer import normalize_dialect_alias
+from .dialects import DEFAULT_DIALECT_REGISTRY, DialectRegistry, normalize_dialect_alias
 
 if TYPE_CHECKING:
     from typing_extensions import TypeVar as _TypeVar
@@ -30,28 +30,42 @@ def require_sqlglot() -> tuple[Any, Any]:
     return sqlglot, exp
 
 
-def normalize_dialect_name(dialect: str | None) -> str:
-    """将方言名（含 `pg`/`sr` 简称）归一化为小写标准名称。"""
-    return normalize_dialect_alias(dialect)
+def normalize_dialect_name(
+    dialect: str | None,
+    *,
+    dialect_registry: DialectRegistry | None = None,
+) -> str:
+    """将方言名（含注册表内全部别名）归一化为小写标准名称。"""
+    return normalize_dialect_alias(dialect, dialect_registry=dialect_registry)
 
 
-def normalize_sqlglot_dialect(dialect: str | None) -> str | None:
-    """将方言名归一化为 sqlglot `read`/`write` 参数。
+def normalize_sqlglot_dialect(
+    dialect: str | None,
+    *,
+    dialect_registry: DialectRegistry | None = None,
+) -> str | None:
+    """将方言名归一化为 sqlglot `read`/`write` 参数（统一来自 `DialectRegistry`）。
 
-    支持 `pg`/`postgresql` -> `postgres`、`sr` -> `starrocks`、`ansi`/空串 -> `None`。
+    支持 `pg`/`postgresql` -> `postgres`、`sr` -> `starrocks`、`ansi`/空串 -> `None`，
+    未注册方言在非严格模式下原样透传小写名。
     """
-    eff = normalize_dialect_name(dialect)
-    if eff in ("", "ansi"):
-        return None
-    if eff == "postgresql":
-        return "postgres"
-    return eff
+    registry = DEFAULT_DIALECT_REGISTRY if dialect_registry is None else dialect_registry
+    return registry.resolve(dialect, strict=False).sqlglot_read
 
 
-def parse_single_sql(sql: str, *, dialect: str | None = "starrocks") -> Any:
+def parse_single_sql(
+    sql: str,
+    *,
+    dialect: str | None = "starrocks",
+    dialect_registry: DialectRegistry | None = None,
+    strict_dialect: bool = False,
+) -> Any:
     """解析并强制要求 SQL 文本恰好为一条语句。"""
     sqlglot, _ = require_sqlglot()
-    stmts = [s for s in sqlglot.parse(sql, read=normalize_sqlglot_dialect(dialect)) if s is not None]
+    registry = DEFAULT_DIALECT_REGISTRY if dialect_registry is None else dialect_registry
+    raw_dialect = "starrocks" if dialect == "" and not strict_dialect else dialect
+    sqlglot_read = registry.resolve(raw_dialect, strict=strict_dialect).sqlglot_read
+    stmts = [s for s in sqlglot.parse(sql, read=sqlglot_read) if s is not None]
     if len(stmts) != 1:
         raise ValueError(f"必须是单条语句（解析出 {len(stmts)} 条）")
     return stmts[0]

@@ -14,6 +14,13 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Literal
 
+from .dialects import (
+    DEFAULT_DIALECT_REGISTRY,
+    DialectLexFlags,
+    DialectRegistry,
+    normalize_dialect_alias,
+)
+
 SqlTokenKind = Literal[
     "word",
     "number",
@@ -30,29 +37,14 @@ SqlTokenKind = Literal[
     "other",
 ]
 
-# 仅在 MySQL / StarRocks / Doris 家族默认开启单引号反斜杠转义与 `#` 行注释
-_BACKSLASH_ESCAPE_DIALECTS: frozenset[str] = frozenset({"mysql", "starrocks", "doris"})
-_HASH_COMMENT_DIALECTS: frozenset[str] = frozenset({"mysql", "starrocks", "doris"})
-# 支持 PG 风格独立 `E'...'` / `e'...'` 转义字符串字面量的方言
-_PG_ESCAPE_STRING_DIALECTS: frozenset[str] = frozenset({"postgres", "postgresql", "ansi", "duckdb"})
-# 使用反引号作为标识符引号的方言（PG / ANSI 不将反引号视为引号）
-_BACKTICK_QUOTE_DIALECTS: frozenset[str] = frozenset(
-    {"mysql", "starrocks", "doris", "bigquery", "spark", "hive", "databricks", "sqlite", "duckdb"}
-)
-# 使用方括号 `[...]` 作为标识符引号的方言（其余方言将 `[` / `]` 保持为普通符号，避免误吞数组下标）
-_BRACKET_IDENT_DIALECTS: frozenset[str] = frozenset({"sqlite", "tsql", "mssql", "sqlserver", "access"})
-# 支持美元引号定界符 `$$...$$` / `$tag$...$tag$` 的方言（ANSI / MySQL 等不启用，避免误吞 `$a + $b$` 等表达式）
-_DOLLAR_QUOTE_DIALECTS: frozenset[str] = frozenset({"postgres", "postgresql", "duckdb", "snowflake"})
-# 支持嵌套 `/* /* ... */ ... */` 块注释的方言
-_NESTED_BLOCK_COMMENT_DIALECTS: frozenset[str] = frozenset({"postgres", "postgresql", "duckdb"})
-# 常见 SQL 方言简称别名映射，统一归一化为标准方言名
-_DIALECT_ALIASES: dict[str, str] = {"pg": "postgres", "sr": "starrocks"}
-
-
-def normalize_dialect_alias(dialect: str | None) -> str:
-    """将方言名（含 `pg`/`sr` 简称）去空白、转小写并归一化为标准方言名（零第三方依赖）。"""
-    eff = (dialect or "").strip().lower()
-    return _DIALECT_ALIASES.get(eff, eff)
+__all__ = [
+    "DialectLexFlags",
+    "SqlToken",
+    "SqlTokenKind",
+    "dialect_lex_flags",
+    "iter_sql_tokens",
+    "normalize_dialect_alias",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,19 +58,6 @@ class SqlToken:
     closed: bool = True
 
 
-@dataclass(frozen=True, slots=True)
-class DialectLexFlags:
-    """单个 SQL 方言的词法特性开关集合。"""
-
-    backslash_escape: bool
-    hash_comment: bool
-    pg_escape_string: bool
-    backtick_quote: bool
-    bracket_ident: bool
-    dollar_quote: bool
-    nested_block_comment: bool
-
-
 def dialect_lex_flags(
     dialect: str = "ansi",
     *,
@@ -88,18 +67,29 @@ def dialect_lex_flags(
     dollar_quote: bool | None = None,
     hash_comment: bool | None = None,
     nested_block_comment: bool | None = None,
+    dialect_registry: DialectRegistry | None = None,
 ) -> DialectLexFlags:
-    """根据 SQL 方言及可选显式覆写开关返回词法特性配置。"""
-    eff = normalize_dialect_alias(dialect or "ansi")
+    """根据 SQL 方言及可选显式覆写开关返回词法特性配置（统一来自 `DialectRegistry`）。"""
+    registry = DEFAULT_DIALECT_REGISTRY if dialect_registry is None else dialect_registry
+    base = registry.resolve(dialect or "ansi", strict=False).lex_flags
+    if (
+        backslash_escape is None
+        and hash_comment is None
+        and backtick_quote is None
+        and bracket_ident is None
+        and dollar_quote is None
+        and nested_block_comment is None
+    ):
+        return base
     return DialectLexFlags(
-        backslash_escape=(eff in _BACKSLASH_ESCAPE_DIALECTS) if backslash_escape is None else backslash_escape,
-        hash_comment=(eff in _HASH_COMMENT_DIALECTS) if hash_comment is None else hash_comment,
-        pg_escape_string=eff in _PG_ESCAPE_STRING_DIALECTS,
-        backtick_quote=(eff in _BACKTICK_QUOTE_DIALECTS) if backtick_quote is None else backtick_quote,
-        bracket_ident=(eff in _BRACKET_IDENT_DIALECTS) if bracket_ident is None else bracket_ident,
-        dollar_quote=(eff in _DOLLAR_QUOTE_DIALECTS) if dollar_quote is None else dollar_quote,
+        backslash_escape=base.backslash_escape if backslash_escape is None else backslash_escape,
+        hash_comment=base.hash_comment if hash_comment is None else hash_comment,
+        pg_escape_string=base.pg_escape_string,
+        backtick_quote=base.backtick_quote if backtick_quote is None else backtick_quote,
+        bracket_ident=base.bracket_ident if bracket_ident is None else bracket_ident,
+        dollar_quote=base.dollar_quote if dollar_quote is None else dollar_quote,
         nested_block_comment=(
-            (eff in _NESTED_BLOCK_COMMENT_DIALECTS) if nested_block_comment is None else nested_block_comment
+            base.nested_block_comment if nested_block_comment is None else nested_block_comment
         ),
     )
 
@@ -205,6 +195,7 @@ def iter_sql_tokens(
     dollar_quote: bool | None = None,
     hash_comment: bool | None = None,
     nested_block_comment: bool | None = None,
+    dialect_registry: DialectRegistry | None = None,
 ) -> Iterator[SqlToken]:
     """按指定 SQL 方言单趟无损切分 SQL 文本并产出 `SqlToken` 流。
 
@@ -216,7 +207,8 @@ def iter_sql_tokens(
       `snowflake` 开启美元引号；
       `sqlite` / `tsql` / `mssql` / `sqlserver` 开启方括号标识符 `[...]`；
     - 其余关键字参数可在特殊词法校验场景（如参数化模板占位符扫描）下显式覆写方言默认开关；
-    - `double_quote_backslash`：默认 `False`；设为 `True` 时在双引号 `\"...\"` 内同样跳过 `\\x` 转义序列。
+    - `double_quote_backslash`：默认 `False`；设为 `True` 时在双引号 `\"...\"` 内同样跳过 `\\x` 转义序列；
+    - `dialect_registry`：可选自定义方言注册表，缺省使用全局不可变 `DEFAULT_DIALECT_REGISTRY`。
     """
     if not sql:
         return
@@ -228,6 +220,7 @@ def iter_sql_tokens(
         dollar_quote=dollar_quote,
         hash_comment=hash_comment,
         nested_block_comment=nested_block_comment,
+        dialect_registry=dialect_registry,
     )
     n = len(sql)
     i = 0

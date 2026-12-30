@@ -206,10 +206,21 @@ def has_dynamic_columns(tree: Any, exp: Any) -> bool:
     return any(_func_canonical_name(node, exp) == "columns" for node in tree.find_all(exp.Anonymous))
 
 
-def forbidden_function_calls(tree: Any, *, extra_forbidden: Collection[str] = ()) -> list[str]:
-    """扫描 AST 中命中的禁用高危函数调用名（去重排序）。"""
+def forbidden_function_calls(
+    tree: Any,
+    *,
+    extra_forbidden: Collection[str] = (),
+    extra_prefixes: Collection[str] = (),
+) -> list[str]:
+    """扫描 AST 中命中的禁用高危函数调用名（去重排序，支持扩展精确名与前缀集合）。"""
     _, exp = require_sqlglot()
     extra_low = {str(name).strip().lower() for name in extra_forbidden if str(name).strip()}
+    extra_prefix_low = tuple(
+        str(prefix).strip().lower() for prefix in extra_prefixes if str(prefix).strip()
+    )
+    all_prefixes = (
+        FORBIDDEN_FUNCTION_PREFIXES + extra_prefix_low if extra_prefix_low else FORBIDDEN_FUNCTION_PREFIXES
+    )
     hits: set[str] = set()
     # SQLite GLOB 为纯模式匹配无文件读取风险（在 AST 中为 exp.Glob 非 exp.Func），不会误杀
     for node in tree.find_all(exp.Func):
@@ -219,7 +230,7 @@ def forbidden_function_calls(tree: Any, *, extra_forbidden: Collection[str] = ()
         if (
             fname in FORBIDDEN_FUNCTIONS
             or fname in extra_low
-            or any(fname.startswith(prefix) for prefix in FORBIDDEN_FUNCTION_PREFIXES)
+            or any(fname.startswith(prefix) for prefix in all_prefixes)
         ):
             hits.add(fname)
     return sorted(hits)

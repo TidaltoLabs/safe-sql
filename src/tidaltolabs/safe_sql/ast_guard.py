@@ -18,17 +18,16 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Generic, Literal, get_args
+from typing import Any, Generic, Literal, Protocol, get_args, runtime_checkable
 
 from ._ast_utils import (
     AllowedTableSpec,
     TMeta,
-    normalize_dialect_name,
-    normalize_sqlglot_dialect,
     parse_single_sql,
     require_sqlglot,
 )
 from .column_scope import analyze_column_scope_detailed, visible_ctes_for_table
+from .dialects import DEFAULT_DIALECT_REGISTRY, DialectRegistry, DialectSpec
 from .forbidden_functions import (
     FORBIDDEN_FUNCTION_PREFIXES,
     FORBIDDEN_FUNCTIONS,
@@ -73,6 +72,9 @@ StaticCheckErrorCode = Literal[
     "DUPLICATE_TABLE_ALIAS",
     "COLUMN_NOT_ALLOWED",
     "MISSING_TABLE_SCHEMA",
+    "CUSTOM_GUARD_VIOLATION",
+    "FORBIDDEN_SCHEMA",
+    "UNSUPPORTED_DIALECT",
 ]
 
 STATIC_CHECK_ERROR_CODES: frozenset[str] = frozenset(get_args(StaticCheckErrorCode))
@@ -88,6 +90,8 @@ __all__ = [
     "HiddenColumnSpec",
     "QueryStaticResult",
     "STATIC_CHECK_ERROR_CODES",
+    "SqlAstGuardContext",
+    "SqlAstGuardHook",
     "StaticCheckErrorCode",
     "StaticCheckIssue",
     "check_query_static",
@@ -102,8 +106,26 @@ __all__ = [
     "used_columns",
 ]
 
-_WHOLE_ROW_DIALECTS: frozenset[str] = frozenset({"postgres", "postgresql", "duckdb"})
-_TWO_PART_DIALECTS: frozenset[str] = frozenset({"postgres", "postgresql", "mysql", "sqlite", "clickhouse"})
+
+@dataclass(frozen=True)
+class SqlAstGuardContext:
+    """自定义 AST 守卫执行上下文（单趟复用已解析 AST、方言规格与表引用解析结果）。"""
+
+    tree: Any
+    sql: str
+    dialect: str
+    dialect_spec: DialectSpec
+    referenced_tables: tuple[AllowedTableSpec[Any], ...]
+    raw_table_refs: tuple[Any, ...]
+
+
+@runtime_checkable
+class SqlAstGuardHook(Protocol):
+    """自定义 SQL AST 静态守卫钩子协议（返回阻断 issue 列表；抛异常时 Fail-Closed 阻断）。"""
+
+    def check(self, ctx: SqlAstGuardContext) -> Sequence[StaticCheckIssue]:
+        """检查已解析 SQL AST 并返回阻断问题序列。"""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +217,8 @@ def extract_referenced_tables(
     *,
     dialect: str = "starrocks",
     default_catalog: str | None = None,
+    dialect_registry: DialectRegistry | None = None,
+    strict_dialect: bool = False,
 ) -> tuple[str, ...]:
     """从参数化 SQL 模板或纯 SQL 中提取真实物理表限定名（自动剔除合法 CTE，小写去重排序）。
 
@@ -203,8 +227,11 @@ def extract_referenced_tables(
     - 经 `parse_single_sql` 与 `table_references` 提取真实表引用（拒绝表函数与无名表）；
     - 按 `catalog.db.name` 拼接并转小写；非两段式方言下若 `catalog` 为空且提供 `default_catalog` 则补全。
     """
-    eff_dialect = normalize_dialect_name(dialect or "starrocks")
-    eff_default_catalog = None if eff_dialect in _TWO_PART_DIALECTS else default_catalog
+    registry = DEFAULT_DIALECT_REGISTRY if dialect_registry is None else dialect_registry
+    raw_dialect = "starrocks" if dialect == "" and not strict_dialect else dialect
+    dialect_spec = registry.resolve(raw_dialect, strict=strict_dialect)
+    eff_dialect = dialect_spec.name
+    eff_default_catalog = default_catalog if dialect_spec.supports_catalog else None
     if params_schema is not None:
         schema_dict = dict(params_schema)
         sql_text = render_template(
@@ -212,10 +239,16 @@ def extract_referenced_tables(
             schema_dict,
             build_example_values(schema_dict),
             dialect=eff_dialect,
+            dialect_registry=registry,
         )
     else:
         sql_text = sql_template
-    tree = parse_single_sql(sql_text, dialect=eff_dialect)
+    tree = parse_single_sql(
+        sql_text,
+        dialect=eff_dialect,
+        dialect_registry=registry,
+        strict_dialect=strict_dialect,
+    )
     refs = table_references(tree)
     names: set[str] = set()
     for ref in refs:
@@ -343,12 +376,18 @@ def check_query_static(
     default_catalog: str | None = None,
     require_schema: bool = False,
     extra_forbidden_functions: Collection[str] = (),
+    extra_forbidden_function_prefixes: Collection[str] = (),
+    forbidden_schemas: Collection[str] = (),
+    custom_guards: Sequence[SqlAstGuardHook] = (),
+    dialect_registry: DialectRegistry | None = None,
+    strict_dialect: bool = False,
 ) -> QueryStaticResult[TMeta]:
     """对参数化查询执行端到端静态校验并生成全限定 `EXPLAIN` SQL。
 
-    校验链路：Schema 校验 -> SQL 模板校验 -> 方言感知示例渲染 -> sqlglot 单句只读 AST 检查 ->
-    动态列投影、高危函数与 MySQL 系统变量封堵 -> 表白名单归属与歧义检查 -> 禁用列 / `SELECT *` /
-    整行引用 / `NATURAL JOIN` / 重复表别名 fail-closed / 作用域感知 `columns` 白名单校验 -> 改写生成 `EXPLAIN`。
+    校验链路：Schema 校验 -> SQL 模板校验 -> 方言解析（strict_dialect=True 拒绝未注册方言） ->
+    方言感知示例渲染 -> sqlglot 单句只读 AST 检查 -> 动态列投影、高危函数/前缀与 MySQL 系统变量封堵 ->
+    禁用 schema 检查 -> 表白名单归属与歧义检查 -> 禁用列 / `SELECT *` / 整行引用 / `NATURAL JOIN` /
+    重复表别名 fail-closed / 作用域感知 `columns` 白名单校验 -> 单趟自定义 AST 守卫 -> 改写生成 `EXPLAIN`。
 
     已知保守防御限制：在 PostgreSQL / DuckDB 方言下，当表名与列名完全相同（如 `SELECT status FROM public.status`）
     时，会保守触发 `WHOLE_ROW_REFERENCE_FORBIDDEN`（可改写为 `SELECT s.status FROM public.status s` 规避）。
@@ -365,9 +404,22 @@ def check_query_static(
         _add_issue(result, "EMPTY_ALLOWLIST", "未提供允许访问的表清单")
         return result
 
-    eff_dialect = normalize_dialect_name(dialect or "starrocks")
-    sqlglot_dialect = normalize_sqlglot_dialect(eff_dialect)
-    eff_default_catalog = None if eff_dialect in _TWO_PART_DIALECTS else default_catalog
+    registry = DEFAULT_DIALECT_REGISTRY if dialect_registry is None else dialect_registry
+    raw_dialect = "starrocks" if dialect == "" and not strict_dialect else dialect
+    try:
+        dialect_spec = registry.resolve(raw_dialect, strict=strict_dialect)
+    except ValueError as e:
+        _add_issue(
+            result,
+            "UNSUPPORTED_DIALECT",
+            str(e),
+            details={"dialect": str(dialect)},
+        )
+        return result
+
+    eff_dialect = dialect_spec.name
+    sqlglot_dialect = dialect_spec.sqlglot_write
+    eff_default_catalog = default_catalog if dialect_spec.supports_catalog else None
 
     try:
         example_sql = render_template(
@@ -375,6 +427,7 @@ def check_query_static(
             params_schema,
             build_example_values(params_schema),
             dialect=eff_dialect,
+            dialect_registry=registry,
         )
     except ValueError as e:
         _add_issue(result, "TEMPLATE_RENDER_FAILED", f"用示例值渲染模板失败：{e}")
@@ -382,7 +435,12 @@ def check_query_static(
 
     result.example_sql = example_sql
     try:
-        tree = parse_single_sql(example_sql, dialect=eff_dialect)
+        tree = parse_single_sql(
+            example_sql,
+            dialect=eff_dialect,
+            dialect_registry=registry,
+            strict_dialect=strict_dialect,
+        )
     except Exception as e:
         _add_issue(result, "SQL_PARSE_FAILED", f"SQL 无法解析：{_first_line(e)}")
         return result
@@ -406,7 +464,17 @@ def check_query_static(
 
     if has_dynamic_columns(tree, exp):
         _add_issue(result, "DYNAMIC_COLUMN_PROJECTION", "禁止使用动态列投影（如 COLUMNS(...)），请显式列出需要的字段")
-    bad_funcs = forbidden_function_calls(tree, extra_forbidden=extra_forbidden_functions)
+    merged_extra_funcs: set[str] = set(dialect_spec.forbidden_functions)
+    merged_extra_funcs.update(str(fn).strip().lower() for fn in extra_forbidden_functions if str(fn).strip())
+    merged_extra_prefixes: list[str] = list(dialect_spec.forbidden_function_prefixes)
+    merged_extra_prefixes.extend(
+        str(pfx).strip().lower() for pfx in extra_forbidden_function_prefixes if str(pfx).strip()
+    )
+    bad_funcs = forbidden_function_calls(
+        tree,
+        extra_forbidden=merged_extra_funcs,
+        extra_prefixes=merged_extra_prefixes,
+    )
     if bad_funcs:
         _add_issue(
             result,
@@ -433,6 +501,31 @@ def check_query_static(
     if not refs:
         _add_issue(result, "NO_TABLE_REFERENCE", "查询至少要引用允许清单内的一张表")
         return result
+
+    merged_forbidden_schemas: frozenset[str] = dialect_spec.forbidden_schemas | frozenset(
+        str(schema).strip().lower() for schema in forbidden_schemas if str(schema).strip()
+    )
+    if merged_forbidden_schemas:
+        hit_schemas: set[str] = set()
+        hit_schema_tables: set[str] = set()
+        for ref in refs:
+            if ref.db:
+                db_low = str(ref.db).strip().lower()
+                if db_low in merged_forbidden_schemas:
+                    hit_schemas.add(db_low)
+                    label = ".".join(p for p in (ref.catalog, ref.db, ref.name) if p)
+                    if label:
+                        hit_schema_tables.add(label.lower())
+        if hit_schemas:
+            sorted_schemas = sorted(hit_schemas)
+            sorted_tables = sorted(hit_schema_tables)
+            _add_issue(
+                result,
+                "FORBIDDEN_SCHEMA",
+                f"禁止访问受限 schema {'、'.join(sorted_schemas)}",
+                details={"schemas": sorted_schemas, "tables": sorted_tables},
+            )
+            return result
 
     pairs: list[tuple[Any, AllowedTableSpec[TMeta]]] = []
     unresolved_set: set[str] = set()
@@ -470,6 +563,26 @@ def check_query_static(
     if not result.ok:
         return result
 
+    if merged_forbidden_schemas:
+        matched_forbidden_schemas: set[str] = set()
+        matched_forbidden_tables: set[str] = set()
+        for tbl in referenced_list:
+            if tbl.schema:
+                schema_low = tbl.schema.strip().lower()
+                if schema_low in merged_forbidden_schemas:
+                    matched_forbidden_schemas.add(schema_low)
+                    matched_forbidden_tables.add(tbl.qualified_name.lower())
+        if matched_forbidden_schemas:
+            sorted_schemas = sorted(matched_forbidden_schemas)
+            sorted_tables = sorted(matched_forbidden_tables)
+            _add_issue(
+                result,
+                "FORBIDDEN_SCHEMA",
+                f"禁止访问受限 schema {'、'.join(sorted_schemas)}",
+                details={"schemas": sorted_schemas, "tables": sorted_tables},
+            )
+            return result
+
     blocked: set[str] = set()
     has_column_whitelist = False
     for t in referenced_list:
@@ -482,7 +595,7 @@ def check_query_static(
     whole_row_buf: QueryStaticResult[TMeta] = QueryStaticResult()
     whole_row_col_ids = (
         _collect_whole_row_column_ids(tree, pairs, exp, whole_row_buf)
-        if eff_dialect in _WHOLE_ROW_DIALECTS
+        if dialect_spec.whole_row_reference_check
         else set()
     )
     scope_analysis = analyze_column_scope_detailed(
@@ -532,7 +645,7 @@ def check_query_static(
 
     missing_schema_tables: set[str] = set()
     for tbl in referenced_list:
-        eff_cat = None if eff_dialect in _TWO_PART_DIALECTS else (tbl.catalog or eff_default_catalog)
+        eff_cat = (tbl.catalog or eff_default_catalog) if dialect_spec.supports_catalog else None
         if not tbl.schema and (require_schema or bool(eff_cat)):
             missing_schema_tables.add(tbl.table)
     if missing_schema_tables:
@@ -547,9 +660,46 @@ def check_query_static(
     if not result.ok:
         return result
 
+    if custom_guards:
+        guard_ctx = SqlAstGuardContext(
+            tree=tree,
+            sql=example_sql,
+            dialect=eff_dialect,
+            dialect_spec=dialect_spec,
+            referenced_tables=tuple(referenced_list),
+            raw_table_refs=tuple(ref for ref, _ in pairs),
+        )
+        for guard in custom_guards:
+            try:
+                guard_issues = list(guard.check(guard_ctx))
+            except Exception as exc:
+                guard_name = type(guard).__name__
+                _add_issue(
+                    result,
+                    "CUSTOM_GUARD_VIOLATION",
+                    f"自定义 AST 守卫 {guard_name} 执行失败（Fail-Closed 阻断）：{_first_line(exc)}",
+                    details={"guard": guard_name, "error_type": type(exc).__name__},
+                )
+                continue
+            for issue in guard_issues:
+                if issue.code in STATIC_CHECK_ERROR_CODES:
+                    result.issues.append(issue)
+                    result.problems.append(issue.message)
+                else:
+                    merged_details = dict(issue.details)
+                    merged_details["guard_code"] = str(issue.code)
+                    _add_issue(
+                        result,
+                        "CUSTOM_GUARD_VIOLATION",
+                        issue.message,
+                        details=merged_details,
+                    )
+        if not result.ok:
+            return result
+
     for ref, tbl in pairs:
         # 两段式方言（PostgreSQL/MySQL/SQLite/ClickHouse）即使元数据含 catalog 也不生成三段全限定名
-        eff_cat = None if eff_dialect in _TWO_PART_DIALECTS else (tbl.catalog or eff_default_catalog)
+        eff_cat = (tbl.catalog or eff_default_catalog) if dialect_spec.supports_catalog else None
         needs_alias = (
             not ref.alias
             and (
@@ -563,5 +713,8 @@ def check_query_static(
         ref.set("db", exp.to_identifier(tbl.schema, quoted=True) if tbl.schema else None)
         ref.set("this", exp.to_identifier(tbl.table, quoted=True))
 
-    result.explain_sql = "EXPLAIN " + tree.sql(dialect=sqlglot_dialect)
+    explain_prefix = dialect_spec.explain_prefix
+    if explain_prefix and not explain_prefix[-1].isspace():
+        explain_prefix += " "
+    result.explain_sql = explain_prefix + tree.sql(dialect=sqlglot_dialect)
     return result

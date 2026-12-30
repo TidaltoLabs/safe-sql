@@ -10,7 +10,8 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from .lexer import iter_sql_tokens, normalize_dialect_alias
+from .dialects import DEFAULT_DIALECT_REGISTRY, DialectRegistry, normalize_dialect_alias
+from .lexer import iter_sql_tokens
 from .schema import (
     FLOAT_ABS_MAX,
     FLOAT_ABS_MIN,
@@ -21,11 +22,6 @@ from .schema import (
     check_string_chars,
     coerce_params,
     validate_params_schema,
-)
-
-# 布尔字面量渲染为 TRUE/FALSE 关键字的 SQL 方言（其余方言及未指定时保持 1/0）
-_BOOLEAN_KEYWORD_DIALECTS: frozenset[str] = frozenset(
-    {"postgres", "postgresql", "ansi", "duckdb", "trino", "presto", "snowflake", "bigquery"}
 )
 
 PLACEHOLDER_RE = re.compile(r"#\{([^{}]*)\}")
@@ -131,16 +127,23 @@ def validate_template(sql_template: Any, params_schema: Any) -> list[str]:
     return problems
 
 
-def render_literal(value: Any, ptype: str, *, dialect: str | None = None) -> str:
+def render_literal(
+    value: Any,
+    ptype: str,
+    *,
+    dialect: str | None = None,
+    dialect_registry: DialectRegistry | None = None,
+) -> str:
     """将类型化后的标量参数渲染为标准 SQL 字面量（负数外包括号、禁止科学计数法与非有限浮点）。"""
     if ptype not in PARAM_TYPES:
         raise ValueError(f"不支持的参数类型 {ptype!r}")
     if ptype == "boolean":
         if not isinstance(value, bool):
             raise ValueError(f"布尔参数必须是布尔值，收到 {value!r}")
-        eff_dialect = normalize_dialect_alias(dialect)
-        if eff_dialect in _BOOLEAN_KEYWORD_DIALECTS:
-            return "TRUE" if value else "FALSE"
+        if dialect and dialect.strip():
+            registry = DEFAULT_DIALECT_REGISTRY if dialect_registry is None else dialect_registry
+            if registry.resolve(dialect, strict=False).boolean_keyword:
+                return "TRUE" if value else "FALSE"
         return "1" if value else "0"
     if ptype == "string":
         if not isinstance(value, str):
@@ -183,6 +186,7 @@ def render_template(
     values: dict[str, Any],
     *,
     dialect: str | None = None,
+    dialect_registry: DialectRegistry | None = None,
 ) -> str:
     """单遍安全渲染参数化 SQL 模板（完成 Schema/模板/参数校验后替换为 SQL 字面量）。"""
     problems = validate_params_schema(params_schema, require_example=False)
@@ -192,9 +196,16 @@ def render_template(
     if problems:
         raise ValueError("SQL 模板无效：" + "；".join(problems))
     typed = coerce_params(params_schema, values)
-    eff_dialect = normalize_dialect_alias(dialect) if dialect is not None else None
+    eff_dialect = (
+        normalize_dialect_alias(dialect, dialect_registry=dialect_registry) if dialect is not None else None
+    )
     properties: dict[str, Any] = params_schema.get("properties") or {}
     return PLACEHOLDER_RE.sub(
-        lambda m: render_literal(typed[m.group(1)], properties[m.group(1)]["type"], dialect=eff_dialect),
+        lambda m: render_literal(
+            typed[m.group(1)],
+            properties[m.group(1)]["type"],
+            dialect=eff_dialect,
+            dialect_registry=dialect_registry,
+        ),
         sql_template,
     )

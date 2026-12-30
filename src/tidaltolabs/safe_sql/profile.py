@@ -9,10 +9,11 @@ from typing import TYPE_CHECKING, Any
 from . import lexer as _lexer
 from . import limit_strip as _limit_strip
 from . import template as _template
+from .dialects import DialectRegistry, normalize_dialect_alias
 
 if TYPE_CHECKING:
     from ._ast_utils import AllowedTableSpec, TMeta
-    from .ast_guard import QueryStaticResult
+    from .ast_guard import QueryStaticResult, SqlAstGuardHook
     from .lexer import DialectLexFlags, SqlToken
     from .limit_strip import TopLevelLimitScan
     from .projection_rewrite import HiddenColumnInjectionResult, HiddenColumnSpec
@@ -39,12 +40,29 @@ class SafeSqlProfile:
     default_catalog: str | None = None
     require_schema: bool = False
     extra_forbidden_functions: frozenset[str] = frozenset()
+    dialect_registry: DialectRegistry | None = None
+    extra_forbidden_function_prefixes: tuple[str, ...] = ()
+    forbidden_schemas: frozenset[str] = frozenset()
+    custom_guards: tuple[SqlAstGuardHook, ...] = ()
+    strict_dialect: bool = False
 
     def __post_init__(self) -> None:
-        normalized = _lexer.normalize_dialect_alias(self.dialect) or "ansi"
+        normalized = (
+            normalize_dialect_alias(self.dialect, dialect_registry=self.dialect_registry) or "ansi"
+        )
         object.__setattr__(self, "dialect", normalized)
         if not isinstance(self.extra_forbidden_functions, frozenset):
             object.__setattr__(self, "extra_forbidden_functions", frozenset(self.extra_forbidden_functions))
+        if not isinstance(self.extra_forbidden_function_prefixes, tuple):
+            object.__setattr__(
+                self,
+                "extra_forbidden_function_prefixes",
+                tuple(self.extra_forbidden_function_prefixes),
+            )
+        if not isinstance(self.forbidden_schemas, frozenset):
+            object.__setattr__(self, "forbidden_schemas", frozenset(self.forbidden_schemas))
+        if not isinstance(self.custom_guards, tuple):
+            object.__setattr__(self, "custom_guards", tuple(self.custom_guards))
 
     def _eff_dialect(self, dialect: str | None) -> str:
         """计算当次调用的有效方言（显式传参优先，否则回退至 Profile 配置）。"""
@@ -54,11 +72,27 @@ class SafeSqlProfile:
         """计算当次调用的有效默认目录（支持显式传入 `None` 覆盖 Profile 默认值）。"""
         return self.default_catalog if isinstance(default_catalog, _UnsetType) else default_catalog
 
-    def parse_single_sql(self, sql: str, *, dialect: str | None = None) -> Any:
+    def _eff_registry(self, dialect_registry: DialectRegistry | None | _UnsetType) -> DialectRegistry | None:
+        """计算当次调用的有效方言注册表（支持显式传入 `None` 覆盖 Profile 默认值）。"""
+        return self.dialect_registry if isinstance(dialect_registry, _UnsetType) else dialect_registry
+
+    def parse_single_sql(
+        self,
+        sql: str,
+        *,
+        dialect: str | None = None,
+        dialect_registry: DialectRegistry | None | _UnsetType = _UNSET,
+        strict_dialect: bool | None = None,
+    ) -> Any:
         """按当前 Profile 方言解析并强制要求 SQL 文本恰好为一条语句。"""
         from ._ast_utils import parse_single_sql as _parse_single_sql
 
-        return _parse_single_sql(sql, dialect=self._eff_dialect(dialect))
+        return _parse_single_sql(
+            sql,
+            dialect=self._eff_dialect(dialect),
+            dialect_registry=self._eff_registry(dialect_registry),
+            strict_dialect=self.strict_dialect if strict_dialect is None else strict_dialect,
+        )
 
     def extract_referenced_tables(
         self,
@@ -67,6 +101,8 @@ class SafeSqlProfile:
         *,
         dialect: str | None = None,
         default_catalog: str | None | _UnsetType = _UNSET,
+        dialect_registry: DialectRegistry | None | _UnsetType = _UNSET,
+        strict_dialect: bool | None = None,
     ) -> tuple[str, ...]:
         """按当前 Profile 提取参数化 SQL 模板或纯 SQL 中的真实物理表限定名。"""
         from .ast_guard import extract_referenced_tables as _extract_referenced_tables
@@ -76,6 +112,8 @@ class SafeSqlProfile:
             params_schema,
             dialect=self._eff_dialect(dialect),
             default_catalog=self._eff_catalog(default_catalog),
+            dialect_registry=self._eff_registry(dialect_registry),
+            strict_dialect=self.strict_dialect if strict_dialect is None else strict_dialect,
         )
 
     def check_query_static(
@@ -88,6 +126,11 @@ class SafeSqlProfile:
         default_catalog: str | None | _UnsetType = _UNSET,
         require_schema: bool | None = None,
         extra_forbidden_functions: Collection[str] | None = None,
+        extra_forbidden_function_prefixes: Collection[str] | None = None,
+        forbidden_schemas: Collection[str] | None = None,
+        custom_guards: Sequence[SqlAstGuardHook] | None = None,
+        dialect_registry: DialectRegistry | None | _UnsetType = _UNSET,
+        strict_dialect: bool | None = None,
     ) -> QueryStaticResult[TMeta]:
         """按当前 Profile 对参数化查询执行端到端静态校验并保留 `TMeta` 泛型透传。"""
         from .ast_guard import check_query_static as _check_query_static
@@ -102,6 +145,15 @@ class SafeSqlProfile:
             extra_forbidden_functions=(
                 self.extra_forbidden_functions if extra_forbidden_functions is None else extra_forbidden_functions
             ),
+            extra_forbidden_function_prefixes=(
+                self.extra_forbidden_function_prefixes
+                if extra_forbidden_function_prefixes is None
+                else extra_forbidden_function_prefixes
+            ),
+            forbidden_schemas=self.forbidden_schemas if forbidden_schemas is None else forbidden_schemas,
+            custom_guards=self.custom_guards if custom_guards is None else custom_guards,
+            dialect_registry=self._eff_registry(dialect_registry),
+            strict_dialect=self.strict_dialect if strict_dialect is None else strict_dialect,
         )
 
     def extract_select_physical_columns(
@@ -144,9 +196,21 @@ class SafeSqlProfile:
             blocked_columns=blocked_columns,
         )
 
-    def render_literal(self, value: Any, ptype: str, *, dialect: str | None = None) -> str:
+    def render_literal(
+        self,
+        value: Any,
+        ptype: str,
+        *,
+        dialect: str | None = None,
+        dialect_registry: DialectRegistry | None | _UnsetType = _UNSET,
+    ) -> str:
         """按当前 Profile 方言将类型化标量参数渲染为标准 SQL 字面量。"""
-        return _template.render_literal(value, ptype, dialect=self._eff_dialect(dialect))
+        return _template.render_literal(
+            value,
+            ptype,
+            dialect=self._eff_dialect(dialect),
+            dialect_registry=self._eff_registry(dialect_registry),
+        )
 
     def render_template(
         self,
@@ -155,6 +219,7 @@ class SafeSqlProfile:
         values: dict[str, Any],
         *,
         dialect: str | None = None,
+        dialect_registry: DialectRegistry | None | _UnsetType = _UNSET,
     ) -> str:
         """按当前 Profile 方言单遍安全渲染参数化 SQL 模板。"""
         return _template.render_template(
@@ -162,6 +227,7 @@ class SafeSqlProfile:
             params_schema,
             values,
             dialect=self._eff_dialect(dialect),
+            dialect_registry=self._eff_registry(dialect_registry),
         )
 
     def dialect_lex_flags(
@@ -174,6 +240,7 @@ class SafeSqlProfile:
         dollar_quote: bool | None = None,
         hash_comment: bool | None = None,
         nested_block_comment: bool | None = None,
+        dialect_registry: DialectRegistry | None | _UnsetType = _UNSET,
     ) -> DialectLexFlags:
         """返回当前 Profile 方言（或显式覆盖方言）的词法特性开关集合。"""
         return _lexer.dialect_lex_flags(
@@ -184,6 +251,7 @@ class SafeSqlProfile:
             dollar_quote=dollar_quote,
             hash_comment=hash_comment,
             nested_block_comment=nested_block_comment,
+            dialect_registry=self._eff_registry(dialect_registry),
         )
 
     def iter_sql_tokens(
@@ -198,6 +266,7 @@ class SafeSqlProfile:
         dollar_quote: bool | None = None,
         hash_comment: bool | None = None,
         nested_block_comment: bool | None = None,
+        dialect_registry: DialectRegistry | None | _UnsetType = _UNSET,
     ) -> Iterator[SqlToken]:
         """按当前 Profile 方言单趟无损切分 SQL 文本并产出 `SqlToken` 流。"""
         return _lexer.iter_sql_tokens(
@@ -210,6 +279,7 @@ class SafeSqlProfile:
             dollar_quote=dollar_quote,
             hash_comment=hash_comment,
             nested_block_comment=nested_block_comment,
+            dialect_registry=self._eff_registry(dialect_registry),
         )
 
     def strip_trailing_sql_comments(self, text: str, *, dialect: str | None = None) -> str:

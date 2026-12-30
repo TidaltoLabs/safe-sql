@@ -279,8 +279,8 @@ def test_pg_boolean_rendering_consistency(dialect: str) -> None:
 
 
 def test_error_codes_and_skip_reasons_contract_and_details() -> None:
-    """验证全部 22 个稳定错误码、14 个跳过原因码公开契约与 `StaticCheckIssue.details` 结构化填充。"""
-    assert len(STATIC_CHECK_ERROR_CODES) == 22
+    """验证全部 25 个稳定错误码、14 个跳过原因码公开契约与 `StaticCheckIssue.details` 结构化填充。"""
+    assert len(STATIC_CHECK_ERROR_CODES) == 25
     assert STATIC_CHECK_ERROR_CODES == frozenset(get_args(StaticCheckErrorCode))
     assert len(HIDDEN_COLUMN_SKIP_REASONS) == 14
     assert HIDDEN_COLUMN_SKIP_REASONS == frozenset(get_args(HiddenColumnSkipReason))

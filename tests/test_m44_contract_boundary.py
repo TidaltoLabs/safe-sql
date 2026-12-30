@@ -137,7 +137,7 @@ def test_strict_public_surface_and_m44_exports() -> None:
     """校验 `__all__` 无重复、全部可达，且覆盖全部 M44 核心只读校验符号。"""
     all_names = list(safe_sql.__all__)
     assert len(all_names) == len(set(all_names)), "__all__ 存在重复导出项"
-    assert len(all_names) == 62
+    assert len(all_names) == 70
 
     all_set = set(all_names)
     missing = REQUIRED_M44_EXPORTS - all_set
@@ -167,7 +167,7 @@ def test_strict_public_surface_and_m44_exports() -> None:
     )
 
     assert STATIC_CHECK_ERROR_CODES == frozenset(get_args(StaticCheckErrorCode))
-    assert len(STATIC_CHECK_ERROR_CODES) == 22
+    assert len(STATIC_CHECK_ERROR_CODES) == 25
     assert HIDDEN_COLUMN_SKIP_REASONS == frozenset(get_args(HiddenColumnSkipReason))
     assert len(HIDDEN_COLUMN_SKIP_REASONS) == 14
 
