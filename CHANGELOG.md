@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.5.1] - 2026-12-30
+
+### 新增与改进
+- **零依赖方言注册表 `DialectSpec` / `DialectRegistry`**：新增 `dialects.py`（不可变 `DialectSpec` / `DialectLexFlags` 与线程安全 `DialectRegistry`，内置 17 个方言）；导出只读冻结的 `DEFAULT_DIALECT_REGISTRY`（`MappingProxyType` + `__setattr__` / `__delattr__` 写删保护）与可写工厂 `build_default_dialect_registry()`。
+- **收敛 4 处分散方言表**：统一将 `lexer.py`、`template.py`、`_ast_utils.py` 与 `ast_guard.py` 中的方言映射收敛委托至 `DialectRegistry`，保留既有默认透传与 `golden_cases` 兼容。
+- **自定义单趟 AST 守卫协议 `SqlAstGuardHook` / `SqlAstGuardContext`**：支持 `custom_guards` 挂接并保持 `tree.copy()` 与重提取 `raw_table_refs` 拷贝隔离，防止原地篡改绕过静态校验；守卫异常采用 Fail-Closed（捕获 `BaseException`，放行 `KeyboardInterrupt` / `SystemExit`），非标准错误码自动归并并保留 `details["guard_code"]` 与 `original_code`。
+- **新增 3 个稳定错误码与策略参数**：`STATIC_CHECK_ERROR_CODES` 新增 `CUSTOM_GUARD_VIOLATION`、`FORBIDDEN_SCHEMA`、`UNSUPPORTED_DIALECT`（共 25 个）；`forbidden_function_calls` 支持 `extra_prefixes`，`check_query_static` 与 `SafeSqlProfile` 透传方言注册表、`extra_forbidden_function_prefixes`、`forbidden_schemas`、`custom_guards`、`strict_dialect`（公开导出 `__all__` 共 70 项）。
+
+### 安全加固
+- **`R15` `explain_prefix` 严格 ASCII 白名单加固**：收紧为 ASCII 白名单正则，封堵 `#` 注释符、控制空白与任意 SQL 载荷注入。
+- **`strict_dialect` 空方言 Fail-Closed**：`SafeSqlProfile` 在 `strict_dialect=True` 且 `dialect` 为空时不再静默回退 `ansi`，直接返回 `UNSUPPORTED_DIALECT`。
+- **只读全局注册表彻底冻结**：`DialectRegistry(readonly=True)` 将内部 `_specs` / `_aliases` 冻结为 `MappingProxyType`，并拦截受保护属性及只读实例写删抛出 `TypeError`。
+
 ## [1.5.0] - 2026-12-30
 
 ### 变更
