@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.4.1] - 2026-12-30
+
+### 变更
+- 全生态锁步对齐 `v1.4.1`（无功能代码改动、零破坏兼容）。
+
 ## [1.4.0] - 2026-12-30
 
 ### 变更
