@@ -47,9 +47,11 @@ class SafeSqlProfile:
     strict_dialect: bool = False
 
     def __post_init__(self) -> None:
-        normalized = (
-            normalize_dialect_alias(self.dialect, dialect_registry=self.dialect_registry) or "ansi"
-        )
+        raw = (self.dialect or "").strip()
+        if not raw:
+            normalized = "" if self.strict_dialect else "ansi"
+        else:
+            normalized = normalize_dialect_alias(raw, dialect_registry=self.dialect_registry)
         object.__setattr__(self, "dialect", normalized)
         if not isinstance(self.extra_forbidden_functions, frozenset):
             object.__setattr__(self, "extra_forbidden_functions", frozenset(self.extra_forbidden_functions))

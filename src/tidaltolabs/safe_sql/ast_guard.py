@@ -661,18 +661,22 @@ def check_query_static(
         return result
 
     if custom_guards:
+        # 向守卫传入拷贝隔离的 AST 与对应表引用节点，彻底杜绝原地篡改绕过后续 explain_sql 生成
+        tree_copy = tree.copy()
         guard_ctx = SqlAstGuardContext(
-            tree=tree,
+            tree=tree_copy,
             sql=example_sql,
             dialect=eff_dialect,
             dialect_spec=dialect_spec,
             referenced_tables=tuple(referenced_list),
-            raw_table_refs=tuple(ref for ref, _ in pairs),
+            raw_table_refs=tuple(table_references(tree_copy)),
         )
         for guard in custom_guards:
             try:
                 guard_issues = list(guard.check(guard_ctx))
-            except Exception as exc:
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException as exc:
                 guard_name = type(guard).__name__
                 _add_issue(
                     result,
@@ -687,7 +691,10 @@ def check_query_static(
                     result.problems.append(issue.message)
                 else:
                     merged_details = dict(issue.details)
-                    merged_details["guard_code"] = str(issue.code)
+                    if "guard_code" not in merged_details:
+                        merged_details["guard_code"] = str(issue.code)
+                    else:
+                        merged_details.setdefault("original_code", str(issue.code))
                     _add_issue(
                         result,
                         "CUSTOM_GUARD_VIOLATION",

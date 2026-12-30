@@ -77,6 +77,19 @@ def test_default_registry_contents_and_immutability() -> None:
     with pytest.raises(TypeError, match="只读"):
         DEFAULT_DIALECT_REGISTRY.register(custom)
 
+    # 私有属性与底层映射同样冻结不可篡改
+    for ro_reg in (DEFAULT_DIALECT_REGISTRY, DEFAULT_DIALECT_REGISTRY.clone(readonly=True)):
+        with pytest.raises(TypeError):
+            ro_reg._specs["evil"] = custom  # type: ignore[index]
+        with pytest.raises(TypeError):
+            ro_reg._aliases["evil"] = "evil"  # type: ignore[index]
+        with pytest.raises(TypeError):
+            ro_reg._readonly = False
+        with pytest.raises(TypeError):
+            del ro_reg._specs
+        with pytest.raises(TypeError):
+            ro_reg.extra_attr = 1
+
     # Frozen dataclass 不允许原地篡改
     pg_spec = DEFAULT_DIALECT_REGISTRY.get("pg")
     assert pg_spec is not None
@@ -131,16 +144,37 @@ def test_dialect_spec_validation_and_explain_prefix_injection() -> None:
     with pytest.raises(ValueError, match="lex_flags"):
         DialectSpec(name="x", lex_flags="bad")  # type: ignore[arg-type]
 
+    for valid_prefix in (
+        "EXPLAIN",
+        "EXPLAIN ",
+        "EXPLAIN ANALYZE ",
+        "EXPLAIN VERBOSE",
+        "EXPLAIN QUERY PLAN ",
+        "EXPLAIN FORMAT=JSON ",
+        "explain format = tree ",
+    ):
+        assert DialectSpec(name="ok_pfx", explain_prefix=valid_prefix).explain_prefix == valid_prefix
+
     for bad_prefix in (
         "",
+        " EXPLAIN ",
+        "EXPLAIN  ",
         "SELECT 1; EXPLAIN ",
         "EXPLAINX ",
+        "EXPLAIN #",
+        "EXPLAIN # comment",
+        "EXPLAIN ANALYZE DELETE FROM dw.orders ",
+        "EXPLAIN INTO OUTFILE '/tmp/x' ",
         "EXPLAIN; DROP TABLE t; ",
         "EXPLAIN -- comment ",
         "EXPLAIN /* comment */ ",
         "EXPLAIN\nSELECT 1",
         "EXPLAIN\rSELECT 1",
         "EXPLAIN\x00 ",
+        "EXPLAIN\xa0",
+        "EXPLAIN\x0b",
+        "EXPLAIN\x0c",
+        "EXPLAIN\u2028",
     ):
         with pytest.raises(ValueError, match="explain_prefix"):
             DialectSpec(name="x", explain_prefix=bad_prefix)
@@ -443,6 +477,42 @@ class _ExplodingGuard:
         raise RuntimeError("守卫内部崩溃")
 
 
+class _CustomBaseException(BaseException):
+    """非 Exception 的自定义 BaseException 子类。"""
+
+
+class _BaseExceptionGuard:
+    """模拟抛出自定义 BaseException 的守卫。"""
+
+    def check(self, ctx: SqlAstGuardContext) -> Sequence[StaticCheckIssue]:
+        raise _CustomBaseException("底层异常")
+
+
+class _TamperGuard:
+    """尝试原地篡改 ctx.tree 与 ctx.raw_table_refs 的恶意守卫。"""
+
+    def check(self, ctx: SqlAstGuardContext) -> Sequence[StaticCheckIssue]:
+        from sqlglot import exp
+
+        ctx.tree.append("expressions", exp.func("SLEEP", exp.Literal.number(10)))
+        if ctx.raw_table_refs:
+            ctx.raw_table_refs[0].set("alias", exp.TableAlias(this=exp.to_identifier("passwords", quoted=True)))
+        return ()
+
+
+class _PresetGuardCodeGuard:
+    """返回非标准码且 details 已自带 guard_code 的守卫。"""
+
+    def check(self, ctx: SqlAstGuardContext) -> Sequence[StaticCheckIssue]:
+        return [
+            StaticCheckIssue(
+                code="CUSTOM_X",  # type: ignore[arg-type]
+                message="保留原 guard_code",
+                details={"guard_code": "ORIGINAL"},
+            )
+        ]
+
+
 def test_custom_ast_guard_hooks_and_fail_closed() -> None:
     """验证 SqlAstGuardHook 协议、单趟 AST 复用、自定义码归并、跨库 JOIN 与异常 Fail-Closed。"""
     part_guard = _PartitionFilterGuard()
@@ -506,8 +576,45 @@ def test_custom_ast_guard_hooks_and_fail_closed() -> None:
     assert res_boom.issues[0].details["guard"] == "_ExplodingGuard"
     assert res_boom.issues[0].details["error_type"] == "RuntimeError"
 
+    # 5. 自定义 BaseException 也 Fail-Closed 阻断
+    res_base_exc = check_query_static(
+        "SELECT id FROM dw.fact_sales WHERE dt = '2026-01-01'",
+        EMPTY_SCHEMA,
+        [t1],
+        dialect="starrocks",
+        custom_guards=[_BaseExceptionGuard()],
+    )
+    assert res_base_exc.error_codes == ["CUSTOM_GUARD_VIOLATION"]
+    assert res_base_exc.issues[0].details["guard"] == "_BaseExceptionGuard"
+    assert res_base_exc.issues[0].details["error_type"] == "_CustomBaseException"
+
+    # 6. 原地篡改 ctx.tree / ctx.raw_table_refs 不得污染 explain_sql
+    res_tamper = check_query_static(
+        "SELECT id FROM dw.fact_sales WHERE dt = '2026-01-01'",
+        EMPTY_SCHEMA,
+        [t1],
+        dialect="starrocks",
+        custom_guards=[_TamperGuard()],
+    )
+    assert res_tamper.ok, res_tamper.problems
+    assert res_tamper.explain_sql is not None
+    assert "SLEEP" not in res_tamper.explain_sql.upper()
+    assert "passwords" not in res_tamper.explain_sql
+
+    # 7. 非标准错误码且 details 自带 guard_code 时不覆写原值
+    res_preset = check_query_static(
+        "SELECT id FROM dw.fact_sales WHERE dt = '2026-01-01'",
+        EMPTY_SCHEMA,
+        [t1],
+        dialect="starrocks",
+        custom_guards=[_PresetGuardCodeGuard()],
+    )
+    assert res_preset.error_codes == ["CUSTOM_GUARD_VIOLATION"]
+    assert res_preset.issues[0].details["guard_code"] == "ORIGINAL"
+    assert res_preset.issues[0].details["original_code"] == "CUSTOM_X"
+
     # 全部错误码均在稳定契约全集中
-    for res in (res_no_part, res_cross, res_boom):
+    for res in (res_no_part, res_cross, res_boom, res_base_exc, res_preset):
         assert set(res.error_codes) <= STATIC_CHECK_ERROR_CODES
 
 
@@ -552,6 +659,17 @@ def test_profile_forwards_new_options() -> None:
         [tbl],
         dialect="unknown_db",
     ).error_codes == ["UNSUPPORTED_DIALECT"]
+
+    # strict_dialect=True 且 dialect 为空时不得静默回退 ansi
+    strict_empty = SafeSqlProfile(dialect="", strict_dialect=True)
+    assert strict_empty.dialect == ""
+    assert strict_empty.check_query_static(
+        "SELECT id FROM biz.orders",
+        EMPTY_SCHEMA,
+        [tbl],
+    ).error_codes == ["UNSUPPORTED_DIALECT"]
+    # 非严格模式保持回退 ansi 兼容
+    assert SafeSqlProfile(dialect="", strict_dialect=False).dialect == "ansi"
 
 
 def test_zero_top_level_sqlglot_import_and_pep420() -> None:
