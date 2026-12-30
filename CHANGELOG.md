@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.5.0] - 2026-12-30
+
+### 变更
+- 全生态锁步对齐 `agent-kit v1.5.0` 发版（本仓无破坏变更，零功能代码改动；`DialectSpec` 顺延至 `v1.5.1`）。
+
 ## [1.4.1] - 2026-12-30
 
 ### 变更
